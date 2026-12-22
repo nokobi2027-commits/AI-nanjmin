@@ -23,7 +23,7 @@ async def generate_nanj_reply(prompt: str) -> str:
     )
     response = await asyncio.to_thread(
         client.models.generate_content,
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=f"{system_instruction}\n\nユーザーの発言: {prompt}",
     )
     text = (response.text or "").strip()
