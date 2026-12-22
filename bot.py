@@ -1,7 +1,7 @@
 import asyncio
 import os
 import random
-from datetime import datetime, time
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -14,13 +14,14 @@ from google import genai
 nest_asyncio.apply()
 
 # =====================
-# 環境変数（Render等で設定）
+# 環境変数 / 直書き設定
 # =====================
-DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-WEBHOOK_URL = os.environ["WEBHOOK_URL"]
-TARGET_CHANNEL_ID = int(os.environ["TARGET_CHANNEL_ID"])
-OWNER_ID = int(os.environ.get("OWNER_ID", "0"))  # メンション用（任意）
+DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]          # RenderのEnvironmentに残す
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]        # RenderのEnvironmentに残す
+
+WEBHOOK_URL = "ここにWebhookのURLを貼る"
+TARGET_CHANNEL_ID = 123456789012345678               # 数字のみ（クォーテーション不要）
+OWNER_ID = 0                                         # メンションしたければ自分のIDを数字で
 
 JST = ZoneInfo("Asia/Tokyo")
 
@@ -89,6 +90,8 @@ def health():
 
 
 async def send_webhook(content: str, username: str, avatar_url: str | None = None):
+    if not WEBHOOK_URL or "ここにWebhookのURL" in WEBHOOK_URL:
+        return
     payload = {"content": content[:2000], "username": username[:80]}
     if avatar_url:
         payload["avatar_url"] = avatar_url
@@ -141,7 +144,7 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author.bot or message.webhook_id is not None:
         return
-    if message.channel.id != TARGET_CHANNEL_ID:
+    if TARGET_CHANNEL_ID and message.channel.id != TARGET_CHANNEL_ID:
         return
 
     # コマンドは先に処理
@@ -180,7 +183,7 @@ async def auto_thread_loop():
     if 2 <= now.hour < 6:
         return
 
-    channel = bot.get_channel(TARGET_CHANNEL_ID)
+    channel = bot.get_channel(TARGET_CHANNEL_ID) if TARGET_CHANNEL_ID else None
     if channel is None:
         return
 
@@ -240,7 +243,7 @@ async def alarm_loop():
     key = f"{today_str}_{hhmm}"
     if hhmm in ALARMS and key not in fired_today:
         fired_today.add(key)
-        channel = bot.get_channel(TARGET_CHANNEL_ID)
+        channel = bot.get_channel(TARGET_CHANNEL_ID) if TARGET_CHANNEL_ID else None
         if channel is None:
             return
         mention = f"<@{OWNER_ID}> " if OWNER_ID else ""
