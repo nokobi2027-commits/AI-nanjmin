@@ -2,3 +2,4 @@ discord.py
 google-genai
 nest_asyncio
 flask
+aiohttp
