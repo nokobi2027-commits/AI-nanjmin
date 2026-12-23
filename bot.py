@@ -19,8 +19,10 @@ JST = ZoneInfo("Asia/Tokyo")
 # 原住民の名前（固定）
 GENJUMIN_NAME = "原住民"
 GENJUMIN_CALL_KEYWORD = "原住民"
-GENJUMIN_PROBABILITY = float(os.environ.get("GENJUMIN_PROBABILITY", "0.30"))
 GENJUMIN_AVATAR_URL = os.environ.get("GENJUMIN_AVATAR_URL", "").strip()
+
+# 交互追加の最大回数（0=原住民1回のみ、1=Bot→Webhook→Bot→Webhookの最大1往復追加）
+EXTRA_ALTERNATE_ROUNDS = int(os.environ.get("EXTRA_ALTERNATE_ROUNDS", "0"))
 
 # 自主発言の間隔（分）
 AUTO_TALK_MIN_MINUTES = int(os.environ.get("AUTO_TALK_MIN_MINUTES", "45"))
@@ -31,6 +33,30 @@ AUTO_TALK_QUIET_END = int(os.environ.get("AUTO_TALK_QUIET_END", "-1"))
 # /トーク モードの会話間隔（秒）
 TALK_MIN_SECONDS = int(os.environ.get("TALK_MIN_SECONDS", "15"))
 TALK_MAX_SECONDS = int(os.environ.get("TALK_MAX_SECONDS", "30"))
+
+# スレの「別の住人」っぽいノリ一覧（毎回ランダムに選ぶ）
+THREAD_ROLES = [
+    ("煽り・いじり", "少し雑に茶化す・いじる。「〜すぎて草」「〜やんけ」系。ガチギレや過度な暴言はしない。"),
+    ("素直に褒める", "普通に感心して軽く褒める。「偉すぎやろ」「ガチですごいやん」系。"),
+    ("現実的ツッコミ", "冷静でちょっと冷めた現実的なツッコミを1行で入れる。「そもそも〜やん」系。"),
+    ("案出し・提案", "軽いアイデアや改善案を1つだけボソッと投げる。「〜してみるとか？」系。"),
+    ("脱力・相槌", "力抜けた短い相槌や共感だけ。「せやな」「まあええか」「ほーん」系。"),
+]
+
+SHORT_AIZUCHI = [
+    "おん",
+    "ほーん",
+    "ふーん",
+    "まあな",
+    "わかる",
+    "それな",
+    "たしかに",
+    "せやな",
+    "草",
+    "まあええか",
+    "ねむ",
+    "はえー",
+]
 
 MAX_MESSAGES_PER_CHANNEL = int(os.environ.get("MAX_HISTORY_PER_CHANNEL", "2000"))
 MAX_PROMPT_LOG_CHARS = int(os.environ.get("MAX_PROMPT_LOG_CHARS", "12000"))
@@ -47,6 +73,7 @@ ALARM_TASKS: dict[int, asyncio.Task] = {}
 TALK_TASKS: dict[int, asyncio.Task] = {}
 CHANNEL_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 ALL_LOGS: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=MAX_MESSAGES_PER_CHANNEL))
+LAST_SPEAKER: dict[int, str] = {}  # "bot" or "webhook"
 LAST_ACTIVE_CHANNEL_ID: int | None = None
 LAST_MESSAGE_TIME: float = 0.0
 
@@ -176,23 +203,27 @@ async def generate_text(
     prompt: str,
     context_logs: str = "",
     speaker: str = "なんJ民",
-    style: str = "短めでテンポよく、自然体",
+    style: str = "5ch/なんJスレの住人らしく雑で短く自然体",
     force_long: bool = False,
 ) -> str:
     length_rule = (
         "今回は「長文」または「具体的に」と求められているので、詳しく丁寧に説明して。"
         if force_long
-        else "基本は1〜2行の超短文で返せ。前置きや説教は省き、テンポ重視で。"
+        else (
+            "必ず1行（10〜35文字くらい）で返せ。"
+            "AIっぽい丁寧語・優等生な励まし・前置き・解説は禁止。"
+            "なんJスレのレスみたいに、ちょっと雑でリアルな口調で。"
+        )
     )
     system_instruction = (
-        f"あなたは「{speaker}」というなんJ風のAIです。"
-        f"口調・キャラの方向性: {style}。"
+        f"あなたは5ch・なんJスレにいる「{speaker}」です。"
+        f"今回のノリ・役回り: {style}。"
         f"{length_rule}"
         "渡された過去ログの文脈やノリを踏まえつつ、不自然に過去を捏造しないでください。"
     )
     parts = [system_instruction]
     if context_logs:
-        parts.append(f"【このチャンネルの過去ログ（新しい順の抜粋）】\n{context_logs}")
+        parts.append(f"【このスレ（チャンネル）の過去ログ】\n{context_logs}")
     parts.append(f"【今回の入力】\n{prompt}")
 
     response = await asyncio.to_thread(
@@ -201,7 +232,7 @@ async def generate_text(
         contents="\n\n".join(parts),
     )
     text = (response.text or "").strip()
-    return text[:1900] if text else "なんや、うまく言葉が出てこんわ"
+    return text[:1900] if text else "草"
 
 
 async def send_genjumin_webhook(content: str) -> bool:
@@ -234,6 +265,36 @@ async def send_genjumin_webhook(content: str) -> bool:
     return False
 
 
+async def send_alternate_message(
+    channel: discord.abc.Messageable,
+    channel_id: int,
+    side: str,
+    content: str,
+    use_typing: bool = False,
+) -> bool:
+    """直前と同じアカウントが連投しないように制御して送信する。"""
+    if LAST_SPEAKER.get(channel_id) == side:
+        return False
+
+    if side == "bot":
+        if use_typing:
+            await run_with_typing(channel, channel.send(content))
+        else:
+            await channel.send(content)
+        LAST_SPEAKER[channel_id] = "bot"
+        ALL_LOGS[channel_id].append(f"なんJ民: {content[:300]}")
+        return True
+
+    if side == "webhook":
+        sent = await send_genjumin_webhook(content)
+        if sent:
+            LAST_SPEAKER[channel_id] = "webhook"
+            ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {content[:300]}")
+        return sent
+
+    return False
+
+
 async def run_with_typing(channel: discord.abc.Messageable, coro):
     async with channel.typing():
         stop_typing = asyncio.Event()
@@ -258,7 +319,6 @@ async def run_with_typing(channel: discord.abc.Messageable, coro):
 
 async def talk_mode_loop(channel: discord.TextChannel | discord.Thread):
     channel_id = channel.id
-    next_speaker = "なんJ民"
     try:
         while not bot.is_closed():
             lock = CHANNEL_LOCKS[channel_id]
@@ -268,45 +328,41 @@ async def talk_mode_loop(channel: discord.TextChannel | discord.Thread):
                         ctx = build_channel_context(channel_id)
                         now = datetime.now(JST)
                         time_label = get_time_label(now)
+                        use_short = random.random() < 0.35
 
-                        if next_speaker == "なんJ民":
-                            prompt = (
-                                f"今はトークモード中（{time_label}の{now.strftime('%H:%M')}頃）。"
-                                "ユーザーは受け身で聞いている。"
-                                "直近の会話の流れを拾うか、新しいゆるい話題を振って、"
-                                "1〜2行で自然に話しかけて。"
-                            )
-                            text = await run_with_typing(
-                                channel,
-                                generate_text(
-                                    prompt,
-                                    context_logs=ctx,
-                                    speaker="なんJ民",
-                                    style="短めでテンポよく、自然体で話題を広げる",
-                                ),
-                            )
-                            await channel.send(text)
-                            ALL_LOGS[channel_id].append(f"なんJ民: {text[:300]}")
-                            save_cache()
-                            next_speaker = GENJUMIN_NAME
-                        else:
-                            if WEBHOOK_URL:
-                                prompt = (
-                                    "今はトークモード中。ユーザーは受け身で聞いている。"
-                                    "直前のなんJ民の発言や会話の流れに軽くツッコミ・相槌を入れつつ、"
-                                    "自分からもひとこと話題を足して1〜2行で返して。"
+                        # 必ず直前と逆の側が喋る
+                        next_side = "webhook" if (LAST_SPEAKER.get(channel_id) == "bot" and WEBHOOK_URL) else "bot"
+
+                        if next_side == "bot":
+                            if use_short:
+                                text = random.choice(SHORT_AIZUCHI)
+                            else:
+                                role_name, role_desc = random.choice(THREAD_ROLES)
+                                text = await run_with_typing(
+                                    channel,
+                                    generate_text(
+                                        f"今は{time_label}の{now.strftime('%H:%M')}頃。"
+                                        "スレの流れを拾うか、ゆるい話題を1行でボソッと投げて。",
+                                        context_logs=ctx,
+                                        speaker="なんJ民",
+                                        style=f"{role_name}: {role_desc}",
+                                    ),
                                 )
+                            await send_alternate_message(channel, channel_id, "bot", text)
+                            save_cache()
+                        else:
+                            if use_short:
+                                text = random.choice(SHORT_AIZUCHI)
+                            else:
+                                role_name, role_desc = random.choice(THREAD_ROLES)
                                 text = await generate_text(
-                                    prompt,
+                                    "直前のレスに対して、スレの別の住人として1行で反応して。",
                                     context_logs=ctx,
                                     speaker=GENJUMIN_NAME,
-                                    style="ひと言ツッコミや相槌が得意な別のなんJ民",
+                                    style=f"{role_name}: {role_desc}",
                                 )
-                                sent = await send_genjumin_webhook(text)
-                                if sent:
-                                    ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {text[:300]}")
-                                    save_cache()
-                            next_speaker = "なんJ民"
+                            await send_alternate_message(channel, channel_id, "webhook", text)
+                            save_cache()
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -345,7 +401,6 @@ async def auto_talk_loop():
         if channel_id is None:
             continue
 
-        # /トーク モード中のチャンネルはそちらに任せる
         active_talk = TALK_TASKS.get(channel_id)
         if active_talk and not active_talk.done():
             continue
@@ -361,57 +416,33 @@ async def auto_talk_loop():
         async with lock:
             try:
                 time_label = get_time_label(now)
-                topic_type = random.choice([
-                    "何気ない日常のひとコマ報告（眠い・腹減った・スマホいじってた・外寒い等）",
-                    "ふと思いついた軽い疑問や話題振り",
-                    "くだらない独り言や小ボケ",
-                    "チャンネルの最近の空気や過去ログに軽く触れるひとこと",
-                ])
                 ctx = build_channel_context(channel_id)
-                solo_genjumin = bool(WEBHOOK_URL) and (random.random() < 0.30)
+                role_name, role_desc = random.choice(THREAD_ROLES)
 
-                if solo_genjumin:
-                    text = await generate_text(
+                nanj_text = await run_with_typing(
+                    channel,
+                    generate_text(
                         f"今は{time_label}の{now.strftime('%H:%M')}頃。"
-                        f"誰も喋っていないので、自分から気まぐれに{topic_type}を1〜2行でボソッと投げて。"
-                        "質問攻めにせず、聞き流せるゆるい感じで。",
+                        "誰も喋ってないスレに、日常のボヤきか軽い話題を1行で投げて。",
                         context_logs=ctx,
+                        speaker="なんJ民",
+                        style=f"{role_name}: {role_desc}",
+                    ),
+                )
+                sent_bot = await send_alternate_message(channel, channel_id, "bot", nanj_text)
+
+                if sent_bot and WEBHOOK_URL and random.random() < 0.65:
+                    await asyncio.sleep(random.uniform(1.0, 2.5))
+                    r_name, r_desc = random.choice(THREAD_ROLES)
+                    gen_text = await generate_text(
+                        f"直前のレス「{nanj_text}」に対して、スレの別の住人として1行で反応して。",
+                        context_logs=build_channel_context(channel_id),
                         speaker=GENJUMIN_NAME,
-                        style="ひと言ツッコミやボヤきが得意ななんJ民",
+                        style=f"{r_name}: {r_desc}",
                     )
-                    sent = await send_genjumin_webhook(text)
-                    if sent:
-                        ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {text[:300]}")
-                        save_cache()
-                else:
-                    nanj_text = await run_with_typing(
-                        channel,
-                        generate_text(
-                            f"今は{time_label}の{now.strftime('%H:%M')}頃。"
-                            f"誰も喋っていないので、自分から気まぐれに{topic_type}を1〜2行で投げて。"
-                            "返事を強要せず、受け身で眺めてても楽しいゆるい感じで。",
-                            context_logs=ctx,
-                            speaker="なんJ民",
-                            style="短めでテンポよく、自然体",
-                        ),
-                    )
-                    await channel.send(nanj_text)
-                    ALL_LOGS[channel_id].append(f"なんJ民: {nanj_text[:300]}")
+                    await send_alternate_message(channel, channel_id, "webhook", gen_text)
 
-                    if WEBHOOK_URL and random.random() < GENJUMIN_PROBABILITY:
-                        await asyncio.sleep(random.uniform(1.0, 2.5))
-                        ctx_after = build_channel_context(channel_id)
-                        gen_text = await generate_text(
-                            f"直前のなんJ民の独り言「{nanj_text}」に対して、横から1行で軽くツッコむか乗っかって。",
-                            context_logs=ctx_after,
-                            speaker=GENJUMIN_NAME,
-                            style="ひと言ツッコミや相槌が得意な別のなんJ民",
-                        )
-                        sent = await send_genjumin_webhook(gen_text)
-                        if sent:
-                            ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {gen_text[:300]}")
-
-                    save_cache()
+                save_cache()
             except Exception as e:
                 print(f"AUTO TALK ERROR: {e}")
 
@@ -458,10 +489,9 @@ async def talk_command(
             await interaction.response.send_message("今トーク中ちゃうで。", ephemeral=True)
         return
 
-    # start
     stop_talk_mode(channel_id)
     await interaction.response.send_message(
-        "🎙️ トーク開始やで！適当に聞き流しててええし、止めたいときは `/トーク 終了` か「トーク終了」って言ってな。"
+        "🎙️ トーク開始やで！止めるときは `/トーク 終了` か「トーク終了」って言ってな。"
     )
     TALK_TASKS[channel_id] = asyncio.create_task(talk_mode_loop(channel))
 
@@ -572,7 +602,7 @@ async def break_command(interaction: discord.Interaction):
     try:
         ctx = build_channel_context(interaction.channel_id or 0)
         coro = generate_text(
-            "作業や勉強の合間の息抜きを1つだけ提案して。伸び・水分補給・小ネタ・軽いお題のどれかを短く1〜2行で。",
+            "作業や勉強の合間の息抜きを1つだけ提案して。伸び・水分補給・小ネタ・軽いお題のどれかを短く1行で。",
             context_logs=ctx,
             speaker="なんJ民",
         )
@@ -591,7 +621,7 @@ async def on_ready():
     global BACKFILL_TASK, AUTO_TALK_TASK
     print(
         f"WEBHOOK_URL set: {bool(WEBHOOK_URL)} | "
-        f"GENJUMIN_PROBABILITY={GENJUMIN_PROBABILITY} | "
+        f"EXTRA_ALTERNATE_ROUNDS={EXTRA_ALTERNATE_ROUNDS} | "
         f"AUTO_TALK={AUTO_TALK_MIN_MINUTES}-{AUTO_TALK_MAX_MINUTES}min | "
         f"TALK_INTERVAL={TALK_MIN_SECONDS}-{TALK_MAX_SECONDS}s"
     )
@@ -623,7 +653,6 @@ async def on_message(message: discord.Message):
     LAST_ACTIVE_CHANNEL_ID = channel_id
     LAST_MESSAGE_TIME = asyncio.get_running_loop().time()
 
-    # テキストでもトーク終了できるようにする
     if content in ("トーク終了", "トークストップ", "終了"):
         if stop_talk_mode(channel_id):
             await message.channel.send("🛑 トーク終了や。また呼んでな。")
@@ -637,38 +666,67 @@ async def on_message(message: discord.Message):
         return
 
     is_long = wants_long_reply(content)
-    called_genjumin = GENJUMIN_CALL_KEYWORD in content
-    spawn_genjumin = called_genjumin or (random.random() < GENJUMIN_PROBABILITY)
 
     async with lock:
         try:
+            # 1. なんJ民（Bot本体）が1レス
             ctx = build_channel_context(channel_id)
+            r1_name, r1_desc = random.choice(THREAD_ROLES)
             nanj_reply = await run_with_typing(
                 message.channel,
                 generate_text(
-                    f"ユーザーの発言: {content}",
+                    f"スレ主の発言: {content}",
                     context_logs=ctx,
                     speaker="なんJ民",
-                    style="短めでテンポよく、自然体",
+                    style=f"{r1_name}: {r1_desc}",
                     force_long=is_long,
                 ),
             )
-            await message.channel.send(nanj_reply)
-            ALL_LOGS[channel_id].append(f"なんJ民: {nanj_reply[:300]}")
+            sent_bot = await send_alternate_message(
+                message.channel, channel_id, "bot", nanj_reply
+            )
 
-            if spawn_genjumin and WEBHOOK_URL:
-                await asyncio.sleep(random.uniform(0.6, 1.4))
-                ctx_with_nanj = build_channel_context(channel_id)
-                genjumin_reply = await generate_text(
-                    f"ユーザーの発言「{content}」と、直前のなんJ民の返信「{nanj_reply}」に対して、横から1〜2行で軽く乗っかるかツッコミを入れて。",
-                    context_logs=ctx_with_nanj,
+            # 2. 原住民（Webhook）が1レス（交互）
+            if sent_bot and WEBHOOK_URL and not is_long:
+                await asyncio.sleep(random.uniform(1.0, 2.2))
+                r2_name, r2_desc = random.choice(THREAD_ROLES)
+                gen_reply = await generate_text(
+                    f"スレ主の発言「{content}」と直前のレス「{nanj_reply}」への別レスとして1行で反応して。",
+                    context_logs=build_channel_context(channel_id),
                     speaker=GENJUMIN_NAME,
-                    style="ひと言ツッコミや相槌が得意な別のなんJ民",
-                    force_long=is_long,
+                    style=f"{r2_name}: {r2_desc}",
                 )
-                sent = await send_genjumin_webhook(genjumin_reply)
-                if sent:
-                    ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {genjumin_reply[:300]}")
+                sent_wh = await send_alternate_message(
+                    message.channel, channel_id, "webhook", gen_reply
+                )
+
+                # 3. 任意で交互に1往復だけ追加（Bot→Webhookの順で連投なし）
+                if sent_wh and EXTRA_ALTERNATE_ROUNDS > 0:
+                    for _ in range(EXTRA_ALTERNATE_ROUNDS):
+                        await asyncio.sleep(random.uniform(1.2, 2.5))
+                        r3_name, r3_desc = random.choice(THREAD_ROLES)
+                        bot_extra = await generate_text(
+                            f"スレの続きとして1行で軽く反応して。",
+                            context_logs=build_channel_context(channel_id),
+                            speaker="なんJ民",
+                            style=f"{r3_name}: {r3_desc}",
+                        )
+                        if not await send_alternate_message(
+                            message.channel, channel_id, "bot", bot_extra
+                        ):
+                            break
+                        await asyncio.sleep(random.uniform(1.2, 2.5))
+                        r4_name, r4_desc = random.choice(THREAD_ROLES)
+                        wh_extra = await generate_text(
+                            f"直前のレス「{bot_extra}」に1行で軽く返して。",
+                            context_logs=build_channel_context(channel_id),
+                            speaker=GENJUMIN_NAME,
+                            style=f"{r4_name}: {r4_desc}",
+                        )
+                        if not await send_alternate_message(
+                            message.channel, channel_id, "webhook", wh_extra
+                        ):
+                            break
 
             save_cache()
         except Exception as e:
