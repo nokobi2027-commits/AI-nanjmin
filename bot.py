@@ -35,8 +35,7 @@ MAX_CACHE_PER_CHANNEL = 120
 PROMPT_HISTORY_LIMIT = 18
 
 # 曜日別スケジュール（weekday: 0=月, 1=火, 2=水, 3=木, 4=金, 5=土, 6=日）
-SHOWER_DAYS = {0, 2, 4}  # 月・水・金
-
+# tasks の1要素ごとに1メッセージ送信し、それぞれに ✅ ❌ が付く
 DAILY_SCHEDULE = [
     {
         "id": "wake_0500",
@@ -44,8 +43,12 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "起きたか〜？おはようやで",
-        "task_text": "トイレ、洗顔、保湿、水1杯飲んできや〜",
-        "track": True,
+        "tasks": [
+            {"id": "0500_toilet", "label": "トイレ"},
+            {"id": "0500_wash", "label": "洗顔"},
+            {"id": "0500_moist", "label": "保湿"},
+            {"id": "0500_water", "label": "水1杯飲む"},
+        ],
     },
     {
         "id": "study_0530",
@@ -53,8 +56,9 @@ DAILY_SCHEDULE = [
         "minute": 30,
         "days": None,
         "greeting": "5:30や、勉強スタートやぞ",
-        "task_text": "5:30〜6:30 勉強（1時間集中）",
-        "track": False,
+        "tasks": [
+            {"id": "0530_study", "label": "勉強（5:30〜6:30）"},
+        ],
     },
     {
         "id": "break_0630",
@@ -62,8 +66,10 @@ DAILY_SCHEDULE = [
         "minute": 30,
         "days": None,
         "greeting": "おつかれ、休憩タイムや",
-        "task_text": "6:30〜7:00 休憩（合間にダンベル片手100回ずつ）",
-        "track": True,
+        "tasks": [
+            {"id": "0630_break", "label": "休憩（6:30〜7:00）"},
+            {"id": "0630_dumbbell", "label": "ダンベル運動（片手100回ずつ）"},
+        ],
     },
     {
         "id": "move_0700",
@@ -71,8 +77,10 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "体動かす時間やで〜",
-        "task_text": "7:00〜7:30 運動（ラジオ体操第一・第二、ウォーキング20分）",
-        "track": True,
+        "tasks": [
+            {"id": "0700_radio", "label": "ラジオ体操第一・第二"},
+            {"id": "0700_walk", "label": "ウォーキング20分"},
+        ],
     },
     {
         "id": "study_0730",
@@ -80,8 +88,9 @@ DAILY_SCHEDULE = [
         "minute": 30,
         "days": None,
         "greeting": "汗かいたら机戻れよ",
-        "task_text": "7:30〜8:30 勉強",
-        "track": False,
+        "tasks": [
+            {"id": "0730_study", "label": "勉強（7:30〜8:30）"},
+        ],
     },
     {
         "id": "clean_0830",
@@ -89,8 +98,9 @@ DAILY_SCHEDULE = [
         "minute": 30,
         "days": None,
         "greeting": "ちょっと部屋整えとこか",
-        "task_text": "8:30〜9:00 掃除など",
-        "track": False,
+        "tasks": [
+            {"id": "0830_clean", "label": "掃除など（8:30〜9:00）"},
+        ],
     },
     {
         "id": "study_0900",
@@ -98,8 +108,11 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "9時や、朝飯も忘んなよ",
-        "task_text": "9:00〜10:00 勉強（5分休憩の間に朝飯・皿洗い）",
-        "track": False,
+        "tasks": [
+            {"id": "0900_study", "label": "勉強（9:00〜10:00）"},
+            {"id": "0900_breakfast", "label": "朝飯（5分休憩中）"},
+            {"id": "0900_dish", "label": "皿洗い（5分休憩中）"},
+        ],
     },
     {
         "id": "study_1000",
@@ -107,8 +120,9 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "10時枠いくで",
-        "task_text": "10:00〜11:00 勉強",
-        "track": False,
+        "tasks": [
+            {"id": "1000_study", "label": "勉強（10:00〜11:00）"},
+        ],
     },
     {
         "id": "study_1100",
@@ -116,8 +130,9 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "昼前のラストスパートや",
-        "task_text": "11:00〜12:00 勉強",
-        "track": False,
+        "tasks": [
+            {"id": "1100_study", "label": "勉強（11:00〜12:00）"},
+        ],
     },
     {
         "id": "midday_mwf_1200",
@@ -125,17 +140,22 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": {0, 2, 4},  # 月・水・金
         "greeting": "昼や！今日はシャワーの日やで",
-        "task_text": "12:00〜13:00 休憩・シャワー・昼寝（ダンベル片手100回も余裕あれば）",
-        "track": True,
+        "tasks": [
+            {"id": "1200_shower", "label": "シャワー（月・水・金）"},
+            {"id": "1200_dumbbell", "label": "ダンベル運動（片手100回ずつ）"},
+            {"id": "1200_nap", "label": "休憩・昼寝（12:00〜13:00）"},
+        ],
     },
     {
         "id": "midday_other_1200",
         "hour": 12,
         "minute": 0,
         "days": {1, 3, 5, 6},  # 火・木・土・日
-        "greeting": "昼や！今日は洗顔デーやからそのまま寝てええぞ",
-        "task_text": "12:00〜13:00 休憩・昼寝",
-        "track": True,
+        "greeting": "昼や！今日はシャワーなしの日や",
+        "tasks": [
+            {"id": "1200_dumbbell", "label": "ダンベル運動（片手100回ずつ）"},
+            {"id": "1200_nap", "label": "休憩・昼寝（12:00〜13:00）"},
+        ],
     },
     {
         "id": "study_1300",
@@ -143,8 +163,9 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "午後スタート、ダレんなよ",
-        "task_text": "13:00〜14:00 勉強",
-        "track": False,
+        "tasks": [
+            {"id": "1300_study", "label": "勉強（13:00〜14:00）"},
+        ],
     },
     {
         "id": "study_1400",
@@ -152,8 +173,9 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "14時枠や",
-        "task_text": "14:00〜15:00 勉強",
-        "track": False,
+        "tasks": [
+            {"id": "1400_study", "label": "勉強（14:00〜15:00）"},
+        ],
     },
     {
         "id": "study_1500",
@@ -161,8 +183,9 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "15時、眠気くる頃やけど踏ん張れ",
-        "task_text": "15:00〜16:00 勉強",
-        "track": False,
+        "tasks": [
+            {"id": "1500_study", "label": "勉強（15:00〜16:00）"},
+        ],
     },
     {
         "id": "study_1600",
@@ -170,26 +193,40 @@ DAILY_SCHEDULE = [
         "minute": 0,
         "days": None,
         "greeting": "最後の勉強枠やで",
-        "task_text": "16:00〜17:00 勉強",
-        "track": False,
+        "tasks": [
+            {"id": "1600_study", "label": "勉強（16:00〜17:00）"},
+        ],
     },
     {
         "id": "evening_mwf_1700",
         "hour": 17,
         "minute": 0,
-        "days": {0, 2, 4},  # 月・水・金（シャワー済みの日）
+        "days": {0, 2, 4},  # 月・水・金
         "greeting": "おつかれ！夜ルーティンいくで",
-        "task_text": "17:00〜 夜飯、掃除、明日の準備、歯磨き、休憩（ダンベル片手100回ずつ）",
-        "track": True,
+        "tasks": [
+            {"id": "1700_dinner", "label": "夜飯"},
+            {"id": "1700_clean", "label": "掃除"},
+            {"id": "1700_prep", "label": "明日の準備"},
+            {"id": "1700_brush", "label": "歯磨き"},
+            {"id": "1700_dumbbell", "label": "ダンベル運動（片手100回ずつ）"},
+            {"id": "1700_rest", "label": "休憩"},
+        ],
     },
     {
         "id": "evening_other_1700",
         "hour": 17,
         "minute": 0,
-        "days": {1, 3, 5, 6},  # 火・木・土・日（夕方洗顔あり）
+        "days": {1, 3, 5, 6},  # 火・木・土・日
         "greeting": "おつかれ！夕方の洗顔からいこか",
-        "task_text": "17:00〜 洗顔、夜飯、掃除、明日の準備、歯磨き、休憩（ダンベル片手100回ずつ）",
-        "track": True,
+        "tasks": [
+            {"id": "1700_wash", "label": "洗顔（夕方）"},
+            {"id": "1700_dinner", "label": "夜飯"},
+            {"id": "1700_clean", "label": "掃除"},
+            {"id": "1700_prep", "label": "明日の準備"},
+            {"id": "1700_brush", "label": "歯磨き"},
+            {"id": "1700_dumbbell", "label": "ダンベル運動（片手100回ずつ）"},
+            {"id": "1700_rest", "label": "休憩"},
+        ],
     },
 ]
 
@@ -223,8 +260,8 @@ LAST_SPEAKER: dict[int, str] = {}
 HISTORY_CACHE: dict[str, list[dict]] = {}
 SCHEDULE_DATA: dict = {
     "channel_id": int(SCHEDULE_CHANNEL_ID_ENV) if SCHEDULE_CHANNEL_ID_ENV.isdigit() else None,
-    "pending_messages": {},
-    "records": [],
+    "pending_messages": {},  # {str(message_id): {"task_id": str, "label": str, "date": str}}
+    "records": [],           # [{"date": "YYYY-MM-DD", "task_id": str, "label": str, "status": "done"|"skip", "ts": str}]
     "last_fired": {},
 }
 ALARMS: list[dict] = []
@@ -461,26 +498,27 @@ async def run_channel_turn(
 
 
 # =========================================================
-# スケジュール送信処理
+# 各行動ごとにタスクメッセージ＋✅❌を送信
 # =========================================================
 async def send_daily_schedule_task(channel: discord.abc.Messageable, item: dict, date_str: str) -> None:
     ch_id = getattr(channel, "id", 0)
     await channel.send(item["greeting"])
     append_history(ch_id, "なんJ民", item["greeting"], is_bot=True)
 
-    task_msg = await channel.send(f"📋 **{date_str}**\n{item['task_text']}")
-    if item.get("track", True):
+    for task in item.get("tasks", []):
+        task_msg = await channel.send(f"📋 **{task['label']}** （{date_str}）")
         try:
             await task_msg.add_reaction("✅")
             await task_msg.add_reaction("❌")
         except Exception as e:
-            print(f"ADD REACTION ERROR: {e}")
+            print(f"ADD REACTION ERROR ({task['id']}): {e}")
 
         SCHEDULE_DATA["pending_messages"][str(task_msg.id)] = {
-            "task_id": item["id"],
+            "task_id": task["id"],
+            "label": task["label"],
             "date": date_str,
-            "task_text": item["task_text"],
         }
+        await asyncio.sleep(0.35)  # レート制限対策で少し間隔をあける
 
     SCHEDULE_DATA["last_fired"][f"{item['id']}:{date_str}"] = date_str
     save_schedule_data()
@@ -575,6 +613,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
     for r in records:
         if r["date"] == meta["date"] and r["task_id"] == meta["task_id"]:
             r["status"] = status
+            r["label"] = meta["label"]
             r["ts"] = now_iso
             updated = True
             break
@@ -582,6 +621,7 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
         records.append({
             "date": meta["date"],
             "task_id": meta["task_id"],
+            "label": meta["label"],
             "status": status,
             "ts": now_iso,
         })
@@ -590,9 +630,9 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
     ch = client.get_channel(payload.channel_id)
     if isinstance(ch, (discord.TextChannel, discord.Thread)):
         if status == "done":
-            await ch.send(f"✅ {meta['date']}（{meta['task_id']}）記録したで！そのままいけ")
+            await ch.send(f"✅ 「{meta['label']}」クリア記録したで！（`/今日` で今日の進捗見れるぞ）")
         else:
-            await ch.send(f"❌ {meta['date']}（{meta['task_id']}）スキップ記録。水だけでも飲んどけ〜")
+            await ch.send(f"❌ 「{meta['label']}」スキップ記録したで。しゃーない次いこ")
 
 
 @client.event
@@ -622,9 +662,27 @@ async def cmd_set_schedule(interaction: discord.Interaction) -> None:
     )
 
 
-@tree.command(name="記録", description="直近のタスク達成記録（✅/❌）を確認する")
+@tree.command(name="今日", description="今日のタスク達成状況（✅/❌）を一覧で見る")
+async def cmd_today(interaction: discord.Interaction) -> None:
+    today = datetime.now(JST).strftime("%Y-%m-%d")
+    todays = [r for r in SCHEDULE_DATA.get("records", []) if r["date"] == today]
+    if not todays:
+        await interaction.response.send_message(f"今日（{today}）はまだ ✅/❌ の記録がないで。", ephemeral=True)
+        return
+
+    done_cnt = sum(1 for r in todays if r["status"] == "done")
+    skip_cnt = sum(1 for r in todays if r["status"] == "skip")
+    lines = [
+        f"{'✅' if r['status'] == 'done' else '❌'} {r.get('label', r['task_id'])}"
+        for r in todays
+    ]
+    body = f"**{today} の記録**（✅ {done_cnt} / ❌ {skip_cnt}）\n" + "\n".join(lines)
+    await interaction.response.send_message(body, ephemeral=True)
+
+
+@tree.command(name="記録", description="直近のタスク達成記録（✅/❌）を一覧で見る")
 async def cmd_records(interaction: discord.Interaction) -> None:
-    records = SCHEDULE_DATA.get("records", [])[-20:]
+    records = SCHEDULE_DATA.get("records", [])[-30:]
     if not records:
         await interaction.response.send_message("まだ記録がないで。", ephemeral=True)
         return
@@ -632,19 +690,19 @@ async def cmd_records(interaction: discord.Interaction) -> None:
     done_cnt = sum(1 for r in records if r["status"] == "done")
     skip_cnt = sum(1 for r in records if r["status"] == "skip")
     lines = [
-        f"{r['date']} [{r['task_id']}] : {'✅' if r['status'] == 'done' else '❌'}"
+        f"{r['date']} : {'✅' if r['status'] == 'done' else '❌'} {r.get('label', r['task_id'])}"
         for r in reversed(records)
     ]
-    body = f"**直近記録**（✅ {done_cnt} / ❌ {skip_cnt}）\n" + "\n".join(lines)
-    await interaction.response.send_message(body, ephemeral=True)
+    body = f"**直近記録（最新30件）**（✅ {done_cnt} / ❌ {skip_cnt}）\n" + "\n".join(lines)
+    await interaction.response.send_message(body[:1900], ephemeral=True)
 
 
-@tree.command(name="テスト起床", description="今すぐ5時起床メッセージと✅/❌タスクをテスト送信する")
+@tree.command(name="テスト起床", description="今すぐ5時起床の個別タスク＋✅/❌をテスト送信する")
 async def cmd_test_wake(interaction: discord.Interaction) -> None:
     await interaction.response.defer(ephemeral=True)
     date_str = datetime.now(JST).strftime("%Y-%m-%d")
     await send_daily_schedule_task(interaction.channel, DAILY_SCHEDULE[0], date_str)
-    await interaction.followup.send("テスト送信したで！", ephemeral=True)
+    await interaction.followup.send("テスト送信したで！✅か❌押したら `/今日` で確認できるぞ", ephemeral=True)
 
 
 @tree.command(name="トーク", description="なんJスレのトークを1レス進める")
