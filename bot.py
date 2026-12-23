@@ -1,742 +1,690 @@
-import os
-import json
 import asyncio
+import json
+import os
 import random
 from collections import defaultdict, deque
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
 import aiohttp
 import discord
 from discord import app_commands
 from google import genai
+from google.genai import types
+from google.genai.errors import APIError
 
+# =========================================================
+# 環境変数・定数
+# =========================================================
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+SCHEDULE_CHANNEL_ID_ENV = os.environ.get("SCHEDULE_CHANNEL_ID", "").strip()
 
-JST = ZoneInfo("Asia/Tokyo")
+PRIMARY_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
 
-# 原住民の名前（固定）
-GENJUMIN_NAME = "原住民"
-GENJUMIN_CALL_KEYWORD = "原住民"
-GENJUMIN_AVATAR_URL = os.environ.get("GENJUMIN_AVATAR_URL", "").strip()
+JST = timezone(timedelta(hours=9))
+CACHE_PATH = Path("history_cache.json")
+SCHEDULE_LOG_PATH = Path("schedule_log.json")
 
-# 交互追加の最大回数（0=原住民1回のみ、1=Bot→Webhook→Bot→Webhookの最大1往復追加）
-EXTRA_ALTERNATE_ROUNDS = int(os.environ.get("EXTRA_ALTERNATE_ROUNDS", "0"))
+MAX_CACHE_PER_CHANNEL = 120
+PROMPT_HISTORY_LIMIT = 18
 
-# 自主発言の間隔（分）
-AUTO_TALK_MIN_MINUTES = int(os.environ.get("AUTO_TALK_MIN_MINUTES", "45"))
-AUTO_TALK_MAX_MINUTES = int(os.environ.get("AUTO_TALK_MAX_MINUTES", "120"))
-AUTO_TALK_QUIET_START = int(os.environ.get("AUTO_TALK_QUIET_START", "-1"))
-AUTO_TALK_QUIET_END = int(os.environ.get("AUTO_TALK_QUIET_END", "-1"))
+# 曜日別スケジュール（weekday: 0=月, 1=火, 2=水, 3=木, 4=金, 5=土, 6=日）
+SHOWER_DAYS = {0, 2, 4}  # 月・水・金
 
-# /トーク モードの会話間隔（秒）
-TALK_MIN_SECONDS = int(os.environ.get("TALK_MIN_SECONDS", "15"))
-TALK_MAX_SECONDS = int(os.environ.get("TALK_MAX_SECONDS", "30"))
+DAILY_SCHEDULE = [
+    {
+        "id": "wake_0500",
+        "hour": 5,
+        "minute": 0,
+        "days": None,
+        "greeting": "起きたか〜？おはようやで",
+        "task_text": "トイレ、洗顔、保湿、水1杯飲んできや〜",
+        "track": True,
+    },
+    {
+        "id": "study_0530",
+        "hour": 5,
+        "minute": 30,
+        "days": None,
+        "greeting": "5:30や、勉強スタートやぞ",
+        "task_text": "5:30〜6:30 勉強（1時間集中）",
+        "track": False,
+    },
+    {
+        "id": "break_0630",
+        "hour": 6,
+        "minute": 30,
+        "days": None,
+        "greeting": "おつかれ、休憩タイムや",
+        "task_text": "6:30〜7:00 休憩（合間にダンベル片手100回ずつ）",
+        "track": True,
+    },
+    {
+        "id": "move_0700",
+        "hour": 7,
+        "minute": 0,
+        "days": None,
+        "greeting": "体動かす時間やで〜",
+        "task_text": "7:00〜7:30 運動（ラジオ体操第一・第二、ウォーキング20分）",
+        "track": True,
+    },
+    {
+        "id": "study_0730",
+        "hour": 7,
+        "minute": 30,
+        "days": None,
+        "greeting": "汗かいたら机戻れよ",
+        "task_text": "7:30〜8:30 勉強",
+        "track": False,
+    },
+    {
+        "id": "clean_0830",
+        "hour": 8,
+        "minute": 30,
+        "days": None,
+        "greeting": "ちょっと部屋整えとこか",
+        "task_text": "8:30〜9:00 掃除など",
+        "track": False,
+    },
+    {
+        "id": "study_0900",
+        "hour": 9,
+        "minute": 0,
+        "days": None,
+        "greeting": "9時や、朝飯も忘んなよ",
+        "task_text": "9:00〜10:00 勉強（5分休憩の間に朝飯・皿洗い）",
+        "track": False,
+    },
+    {
+        "id": "study_1000",
+        "hour": 10,
+        "minute": 0,
+        "days": None,
+        "greeting": "10時枠いくで",
+        "task_text": "10:00〜11:00 勉強",
+        "track": False,
+    },
+    {
+        "id": "study_1100",
+        "hour": 11,
+        "minute": 0,
+        "days": None,
+        "greeting": "昼前のラストスパートや",
+        "task_text": "11:00〜12:00 勉強",
+        "track": False,
+    },
+    {
+        "id": "midday_mwf_1200",
+        "hour": 12,
+        "minute": 0,
+        "days": {0, 2, 4},  # 月・水・金
+        "greeting": "昼や！今日はシャワーの日やで",
+        "task_text": "12:00〜13:00 休憩・シャワー・昼寝（ダンベル片手100回も余裕あれば）",
+        "track": True,
+    },
+    {
+        "id": "midday_other_1200",
+        "hour": 12,
+        "minute": 0,
+        "days": {1, 3, 5, 6},  # 火・木・土・日
+        "greeting": "昼や！今日は洗顔デーやからそのまま寝てええぞ",
+        "task_text": "12:00〜13:00 休憩・昼寝",
+        "track": True,
+    },
+    {
+        "id": "study_1300",
+        "hour": 13,
+        "minute": 0,
+        "days": None,
+        "greeting": "午後スタート、ダレんなよ",
+        "task_text": "13:00〜14:00 勉強",
+        "track": False,
+    },
+    {
+        "id": "study_1400",
+        "hour": 14,
+        "minute": 0,
+        "days": None,
+        "greeting": "14時枠や",
+        "task_text": "14:00〜15:00 勉強",
+        "track": False,
+    },
+    {
+        "id": "study_1500",
+        "hour": 15,
+        "minute": 0,
+        "days": None,
+        "greeting": "15時、眠気くる頃やけど踏ん張れ",
+        "task_text": "15:00〜16:00 勉強",
+        "track": False,
+    },
+    {
+        "id": "study_1600",
+        "hour": 16,
+        "minute": 0,
+        "days": None,
+        "greeting": "最後の勉強枠やで",
+        "task_text": "16:00〜17:00 勉強",
+        "track": False,
+    },
+    {
+        "id": "evening_mwf_1700",
+        "hour": 17,
+        "minute": 0,
+        "days": {0, 2, 4},  # 月・水・金（シャワー済みの日）
+        "greeting": "おつかれ！夜ルーティンいくで",
+        "task_text": "17:00〜 夜飯、掃除、明日の準備、歯磨き、休憩（ダンベル片手100回ずつ）",
+        "track": True,
+    },
+    {
+        "id": "evening_other_1700",
+        "hour": 17,
+        "minute": 0,
+        "days": {1, 3, 5, 6},  # 火・木・土・日（夕方洗顔あり）
+        "greeting": "おつかれ！夕方の洗顔からいこか",
+        "task_text": "17:00〜 洗顔、夜飯、掃除、明日の準備、歯磨き、休憩（ダンベル片手100回ずつ）",
+        "track": True,
+    },
+]
 
-# スレの「別の住人」っぽいノリ一覧（毎回ランダムに選ぶ）
 THREAD_ROLES = [
-    ("煽り・いじり", "少し雑に茶化す・いじる。「〜すぎて草」「〜やんけ」系。ガチギレや過度な暴言はしない。"),
-    ("素直に褒める", "普通に感心して軽く褒める。「偉すぎやろ」「ガチですごいやん」系。"),
-    ("現実的ツッコミ", "冷静でちょっと冷めた現実的なツッコミを1行で入れる。「そもそも〜やん」系。"),
-    ("案出し・提案", "軽いアイデアや改善案を1つだけボソッと投げる。「〜してみるとか？」系。"),
-    ("脱力・相槌", "力抜けた短い相槌や共感だけ。「せやな」「まあええか」「ほーん」系。"),
+    {"name": "なんJ民A", "tone": "煽り気味の定番なんJ語録と皮肉。短文でテンポ重視。"},
+    {"name": "なんJ民B", "tone": "冷笑・ツッコミ役。過激なヤジや呆れを混ぜる。"},
+    {"name": "原住民", "tone": "古参気取りで上から目線。独自解釈や暴言ぎみの感想を言う。"},
 ]
 
-SHORT_AIZUCHI = [
-    "おん",
-    "ほーん",
-    "ふーん",
-    "まあな",
-    "わかる",
-    "それな",
-    "たしかに",
-    "せやな",
-    "草",
-    "まあええか",
-    "ねむ",
-    "はえー",
-]
+SYSTEM_INSTRUCTION = """
+あなたはDiscordのなんJ風スレ住人Bot「なんJ民」です。
+- なんJ風の煽り・皮肉・暴言・砕けた口調を許容しつつ、テンポよく短めに返す。
+- 同じ発言者が連続しないように、直前の流れを踏まえて噛みつく。
+- 事実確認が必要な捏造や個人情報・外部攻撃の指示は出さない。
+"""
 
-MAX_MESSAGES_PER_CHANNEL = int(os.environ.get("MAX_HISTORY_PER_CHANNEL", "2000"))
-MAX_PROMPT_LOG_CHARS = int(os.environ.get("MAX_PROMPT_LOG_CHARS", "12000"))
-CACHE_FILE = "history_cache.json"
-
+# =========================================================
+# 初期化
+# =========================================================
 intents = discord.Intents.default()
 intents.message_content = True
+intents.guilds = True
+intents.reactions = True
 
-bot = discord.Client(intents=intents)
-tree = app_commands.CommandTree(bot)
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
+genai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-ALARM_TASKS: dict[int, asyncio.Task] = {}
-TALK_TASKS: dict[int, asyncio.Task] = {}
 CHANNEL_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
-ALL_LOGS: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=MAX_MESSAGES_PER_CHANNEL))
-LAST_SPEAKER: dict[int, str] = {}  # "bot" or "webhook"
-LAST_ACTIVE_CHANNEL_ID: int | None = None
-LAST_MESSAGE_TIME: float = 0.0
-
-HISTORY_READY = False
-BACKFILL_TASK: asyncio.Task | None = None
-AUTO_TALK_TASK: asyncio.Task | None = None
-
-
-def wants_long_reply(text: str) -> bool:
-    return ("長文" in text) or ("具体的に" in text)
-
-
-def is_quiet_hour(now: datetime) -> bool:
-    if AUTO_TALK_QUIET_START < 0 or AUTO_TALK_QUIET_END < 0:
-        return False
-    h = now.hour
-    if AUTO_TALK_QUIET_START < AUTO_TALK_QUIET_END:
-        return AUTO_TALK_QUIET_START <= h < AUTO_TALK_QUIET_END
-    return h >= AUTO_TALK_QUIET_START or h < AUTO_TALK_QUIET_END
+LAST_SPEAKER: dict[int, str] = {}
+HISTORY_CACHE: dict[str, list[dict]] = {}
+SCHEDULE_DATA: dict = {
+    "channel_id": int(SCHEDULE_CHANNEL_ID_ENV) if SCHEDULE_CHANNEL_ID_ENV.isdigit() else None,
+    "pending_messages": {},
+    "records": [],
+    "last_fired": {},
+}
+ALARMS: list[dict] = []
+AUTO_TALK_ENABLED = True
+AUTO_TALK_INTERVAL_SEC = 420
 
 
-def get_time_label(now: datetime) -> str:
-    h = now.hour
-    if 5 <= h < 10:
-        return "朝"
-    if 10 <= h < 15:
-        return "昼"
-    if 15 <= h < 18:
-        return "夕方"
-    if 18 <= h < 23:
-        return "夜"
-    return "深夜"
-
-
-def save_cache():
+# =========================================================
+# JSON読み書き
+# =========================================================
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
     try:
-        payload = {str(cid): list(msgs) for cid, msgs in ALL_LOGS.items()}
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception as e:
-        print(f"CACHE SAVE ERROR: {e}")
+        print(f"JSON LOAD ERROR ({path}): {e}")
+        return default
 
 
-def load_cache():
-    if not os.path.exists(CACHE_FILE):
-        return
+def save_json(path: Path, data) -> None:
     try:
-        with open(CACHE_FILE, "r", encoding="utf-8") as f:
-            payload = json.load(f)
-        for cid_str, msgs in payload.items():
-            cid = int(cid_str)
-            dq = deque(maxlen=MAX_MESSAGES_PER_CHANNEL)
-            for line in msgs[-MAX_MESSAGES_PER_CHANNEL:]:
-                dq.append(line)
-            ALL_LOGS[cid] = dq
-        print(f"Loaded cache for {len(ALL_LOGS)} channels")
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
     except Exception as e:
-        print(f"CACHE LOAD ERROR: {e}")
+        print(f"JSON SAVE ERROR ({path}): {e}")
 
 
-def build_channel_context(channel_id: int) -> str:
-    msgs = list(ALL_LOGS.get(channel_id, ()))
-    if not msgs:
-        return ""
-    picked: list[str] = []
-    total = 0
-    for line in reversed(msgs):
-        if total + len(line) + 1 > MAX_PROMPT_LOG_CHARS:
-            break
-        picked.append(line)
-        total += len(line) + 1
-    picked.reverse()
-    return "\n".join(picked)
+def load_schedule_data() -> None:
+    loaded = load_json(SCHEDULE_LOG_PATH, {})
+    if isinstance(loaded, dict):
+        if loaded.get("channel_id"):
+            SCHEDULE_DATA["channel_id"] = loaded["channel_id"]
+        if isinstance(loaded.get("pending_messages"), dict):
+            SCHEDULE_DATA["pending_messages"] = loaded["pending_messages"]
+        if isinstance(loaded.get("records"), list):
+            SCHEDULE_DATA["records"] = loaded["records"]
+        if isinstance(loaded.get("last_fired"), dict):
+            SCHEDULE_DATA["last_fired"] = loaded["last_fired"]
 
 
-async def backfill_all_logs():
-    global HISTORY_READY, LAST_ACTIVE_CHANNEL_ID
-    load_cache()
-    total_channels = 0
-    total_msgs = 0
+def save_schedule_data() -> None:
+    save_json(SCHEDULE_LOG_PATH, SCHEDULE_DATA)
 
-    for guild in bot.guilds:
-        targets: list[discord.abc.Messageable] = list(guild.text_channels)
-        for thread in guild.threads:
-            targets.append(thread)
 
-        for ch in targets:
-            me = guild.me
-            perms = ch.permissions_for(me) if (me and hasattr(ch, "permissions_for")) else None
-            if perms and not (perms.read_messages and perms.read_message_history):
-                continue
+def append_history(channel_id: int, author: str, content: str, is_bot: bool) -> None:
+    key = str(channel_id)
+    dq = deque(HISTORY_CACHE.get(key, []), maxlen=MAX_CACHE_PER_CHANNEL)
+    dq.append({
+        "ts": datetime.now(JST).isoformat(),
+        "author": author,
+        "content": content[:600],
+        "is_bot": is_bot,
+    })
+    HISTORY_CACHE[key] = list(dq)
+    save_json(CACHE_PATH, HISTORY_CACHE)
 
-            if LAST_ACTIVE_CHANNEL_ID is None and isinstance(ch, discord.TextChannel):
-                LAST_ACTIVE_CHANNEL_ID = ch.id
 
-            lines: list[str] = []
+# =========================================================
+# 503/429回避付き Gemini 呼び出し
+# =========================================================
+def _sync_generate(model: str, prompt: str, system_instruction: str) -> str:
+    resp = genai_client.models.generate_content(
+        model=model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=1.0,
+            max_output_tokens=320,
+        ),
+    )
+    return (resp.text or "").strip()
+
+
+async def generate_with_retry(prompt: str, system_instruction: str = SYSTEM_INSTRUCTION) -> str:
+    models = [PRIMARY_MODEL] + [m for m in FALLBACK_MODELS if m != PRIMARY_MODEL]
+    last_err: Exception | None = None
+
+    for model in models:
+        for attempt in range(3):
             try:
-                async for msg in ch.history(limit=MAX_MESSAGES_PER_CHANNEL):
-                    text = (msg.content or "").strip()
-                    if not text:
-                        continue
-                    if msg.webhook_id is not None:
-                        author = msg.author.display_name or GENJUMIN_NAME
-                    elif msg.author.bot:
-                        author = "なんJ民"
-                    else:
-                        author = msg.author.display_name
-                    lines.append(f"{author}: {text[:300]}")
-                lines.reverse()
-                if lines:
-                    dq = deque(maxlen=MAX_MESSAGES_PER_CHANNEL)
-                    for line in lines:
-                        dq.append(line)
-                    ALL_LOGS[ch.id] = dq
-                    total_channels += 1
-                    total_msgs += len(lines)
-                await asyncio.sleep(0.25)
+                text = await asyncio.wait_for(
+                    asyncio.to_thread(_sync_generate, model, prompt, system_instruction),
+                    timeout=25.0,
+                )
+                if text:
+                    return text
+                raise RuntimeError("Empty response from Gemini")
+            except APIError as e:
+                last_err = e
+                code = getattr(e, "code", None)
+                msg = str(e)
+                is_transient = code in (429, 500, 502, 503, 504) or any(
+                    k in msg for k in ("503", "429", "UNAVAILABLE", "overloaded", "RESOURCE_EXHAUSTED")
+                )
+                print(f"GEMINI APIError model={model} attempt={attempt+1} code={code}: {e}")
+                if not is_transient:
+                    break
+            except asyncio.TimeoutError as e:
+                last_err = e
+                print(f"GEMINI TIMEOUT model={model} attempt={attempt+1}")
             except Exception as e:
-                print(f"BACKFILL SKIP ({getattr(ch, 'name', ch.id)}): {e}")
+                last_err = e
+                print(f"GEMINI ERROR model={model} attempt={attempt+1}: {e}")
+                break
 
-    save_cache()
-    HISTORY_READY = True
-    print(f"Backfill complete: {total_channels} channels, {total_msgs} messages")
+            backoff = (2 ** attempt) + random.uniform(0.4, 1.8)
+            await asyncio.sleep(backoff)
 
-
-async def generate_text(
-    prompt: str,
-    context_logs: str = "",
-    speaker: str = "なんJ民",
-    style: str = "5ch/なんJスレの住人らしく雑で短く自然体",
-    force_long: bool = False,
-) -> str:
-    length_rule = (
-        "今回は「長文」または「具体的に」と求められているので、詳しく丁寧に説明して。"
-        if force_long
-        else (
-            "必ず1行（10〜35文字くらい）で返せ。"
-            "AIっぽい丁寧語・優等生な励まし・前置き・解説は禁止。"
-            "なんJスレのレスみたいに、ちょっと雑でリアルな口調で。"
-        )
-    )
-    system_instruction = (
-        f"あなたは5ch・なんJスレにいる「{speaker}」です。"
-        f"今回のノリ・役回り: {style}。"
-        f"{length_rule}"
-        "渡された過去ログの文脈やノリを踏まえつつ、不自然に過去を捏造しないでください。"
-    )
-    parts = [system_instruction]
-    if context_logs:
-        parts.append(f"【このスレ（チャンネル）の過去ログ】\n{context_logs}")
-    parts.append(f"【今回の入力】\n{prompt}")
-
-    response = await asyncio.to_thread(
-        client.models.generate_content,
-        model="gemini-3.5-flash-lite",
-        contents="\n\n".join(parts),
-    )
-    text = (response.text or "").strip()
-    return text[:1900] if text else "草"
+    raise RuntimeError(f"All models failed for 503/429/timeout: {last_err}")
 
 
-async def send_genjumin_webhook(content: str) -> bool:
-    if not WEBHOOK_URL:
-        print("WEBHOOK SKIP: WEBHOOK_URL is empty")
-        return False
-
-    payload: dict[str, str] = {
-        "content": content,
-        "username": GENJUMIN_NAME,
-    }
-    if GENJUMIN_AVATAR_URL:
-        payload["avatar_url"] = GENJUMIN_AVATAR_URL
-
-    async with aiohttp.ClientSession() as session:
-        async with session.post(WEBHOOK_URL, json=payload) as resp:
-            if 200 <= resp.status < 300:
-                return True
-            body = await resp.text()
-            print(f"WEBHOOK ERROR ({resp.status}): {body[:200]}")
-
-    if GENJUMIN_AVATAR_URL:
-        fallback_payload = {"content": content, "username": GENJUMIN_NAME}
-        async with aiohttp.ClientSession() as session:
-            async with session.post(WEBHOOK_URL, json=fallback_payload) as resp:
-                if 200 <= resp.status < 300:
-                    return True
-                body = await resp.text()
-                print(f"WEBHOOK FALLBACK ERROR ({resp.status}): {body[:200]}")
-    return False
-
-
-async def send_alternate_message(
+# =========================================================
+# 送信（Webhook優先 → 通常replyフォールバック）
+# =========================================================
+async def send_as_role(
     channel: discord.abc.Messageable,
-    channel_id: int,
-    side: str,
     content: str,
-    use_typing: bool = False,
-) -> bool:
-    """直前と同じアカウントが連投しないように制御して送信する。"""
-    if LAST_SPEAKER.get(channel_id) == side:
-        return False
-
-    if side == "bot":
-        if use_typing:
-            await run_with_typing(channel, channel.send(content))
-        else:
-            await channel.send(content)
-        LAST_SPEAKER[channel_id] = "bot"
-        ALL_LOGS[channel_id].append(f"なんJ民: {content[:300]}")
-        return True
-
-    if side == "webhook":
-        sent = await send_genjumin_webhook(content)
-        if sent:
-            LAST_SPEAKER[channel_id] = "webhook"
-            ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {content[:300]}")
-        return sent
-
-    return False
-
-
-async def run_with_typing(channel: discord.abc.Messageable, coro):
-    async with channel.typing():
-        stop_typing = asyncio.Event()
-
-        async def keep_typing():
-            while not stop_typing.is_set():
-                try:
-                    await asyncio.wait_for(stop_typing.wait(), timeout=3.0)
-                except asyncio.TimeoutError:
-                    try:
-                        await channel.typing()
-                    except Exception:
-                        break
-
-        typing_task = asyncio.create_task(keep_typing())
+    role_name: str,
+    reply_to: discord.Message | None = None,
+) -> None:
+    content = content[:1900]
+    if WEBHOOK_URL:
         try:
-            return await coro
-        finally:
-            stop_typing.set()
-            await typing_task
+            async with aiohttp.ClientSession() as session:
+                wh = discord.Webhook.from_url(WEBHOOK_URL, session=session)
+                thread = channel if isinstance(channel, discord.Thread) else None
+                kwargs = {"content": content, "username": role_name, "wait": False}
+                if thread is not None:
+                    kwargs["thread"] = thread
+                await asyncio.wait_for(wh.send(**kwargs), timeout=10.0)
+                return
+        except Exception as e:
+            print(f"WEBHOOK FALLBACK ({role_name}): {e}")
+
+    if reply_to is not None:
+        await reply_to.reply(content, mention_author=False)
+    else:
+        await channel.send(content)
 
 
-async def talk_mode_loop(channel: discord.TextChannel | discord.Thread):
-    channel_id = channel.id
+def pick_next_role(channel_id: int) -> dict:
+    prev = LAST_SPEAKER.get(channel_id)
+    candidates = [r for r in THREAD_ROLES if r["name"] != prev] or THREAD_ROLES
+    chosen = random.choice(candidates)
+    LAST_SPEAKER[channel_id] = chosen["name"]
+    return chosen
+
+
+def build_prompt(channel_id: int, role: dict, extra_instruction: str = "") -> str:
+    logs = HISTORY_CACHE.get(str(channel_id), [])[-PROMPT_HISTORY_LIMIT:]
+    formatted = "\n".join(f"{x['author']}: {x['content']}" for x in logs) or "（ログなし）"
+    return (
+        f"あなたの役割: {role['name']}（{role['tone']}）\n"
+        f"直前発言者との被り回避: {LAST_SPEAKER.get(channel_id, 'なし')}\n"
+        f"{extra_instruction}\n\n"
+        f"--- 直近ログ ---\n{formatted}\n"
+        "上の流れを受けて1レスだけ返せ。"
+    )
+
+
+async def keep_typing_until(channel: discord.abc.Messageable, stop_event: asyncio.Event) -> None:
     try:
-        while not bot.is_closed():
-            lock = CHANNEL_LOCKS[channel_id]
-            if not lock.locked():
-                async with lock:
-                    try:
-                        ctx = build_channel_context(channel_id)
-                        now = datetime.now(JST)
-                        time_label = get_time_label(now)
-                        use_short = random.random() < 0.35
-
-                        # 必ず直前と逆の側が喋る
-                        next_side = "webhook" if (LAST_SPEAKER.get(channel_id) == "bot" and WEBHOOK_URL) else "bot"
-
-                        if next_side == "bot":
-                            if use_short:
-                                text = random.choice(SHORT_AIZUCHI)
-                            else:
-                                role_name, role_desc = random.choice(THREAD_ROLES)
-                                text = await run_with_typing(
-                                    channel,
-                                    generate_text(
-                                        f"今は{time_label}の{now.strftime('%H:%M')}頃。"
-                                        "スレの流れを拾うか、ゆるい話題を1行でボソッと投げて。",
-                                        context_logs=ctx,
-                                        speaker="なんJ民",
-                                        style=f"{role_name}: {role_desc}",
-                                    ),
-                                )
-                            await send_alternate_message(channel, channel_id, "bot", text)
-                            save_cache()
-                        else:
-                            if use_short:
-                                text = random.choice(SHORT_AIZUCHI)
-                            else:
-                                role_name, role_desc = random.choice(THREAD_ROLES)
-                                text = await generate_text(
-                                    "直前のレスに対して、スレの別の住人として1行で反応して。",
-                                    context_logs=ctx,
-                                    speaker=GENJUMIN_NAME,
-                                    style=f"{role_name}: {role_desc}",
-                                )
-                            await send_alternate_message(channel, channel_id, "webhook", text)
-                            save_cache()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        print(f"TALK MODE ERROR: {e}")
-
-            wait_sec = random.randint(
-                max(5, TALK_MIN_SECONDS),
-                max(TALK_MIN_SECONDS, TALK_MAX_SECONDS),
-            )
-            await asyncio.sleep(wait_sec)
+        while not stop_event.is_set():
+            try:
+                async with channel.typing():
+                    await asyncio.wait_for(stop_event.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                continue
+            except Exception:
+                break
     except asyncio.CancelledError:
         pass
 
 
-def stop_talk_mode(channel_id: int) -> bool:
-    task = TALK_TASKS.pop(channel_id, None)
-    if task and not task.done():
-        task.cancel()
-        return True
-    return False
-
-
-async def auto_talk_loop():
-    await bot.wait_until_ready()
-    while not bot.is_closed():
-        min_sec = max(60, AUTO_TALK_MIN_MINUTES * 60)
-        max_sec = max(min_sec, AUTO_TALK_MAX_MINUTES * 60)
-        wait_sec = random.randint(min_sec, max_sec)
-        await asyncio.sleep(wait_sec)
-
-        now = datetime.now(JST)
-        if is_quiet_hour(now):
-            continue
-
-        channel_id = LAST_ACTIVE_CHANNEL_ID
-        if channel_id is None:
-            continue
-
-        active_talk = TALK_TASKS.get(channel_id)
-        if active_talk and not active_talk.done():
-            continue
-
-        channel = bot.get_channel(channel_id)
-        if channel is None or not isinstance(channel, (discord.TextChannel, discord.Thread)):
-            continue
-
-        lock = CHANNEL_LOCKS[channel_id]
-        if lock.locked():
-            continue
-
-        async with lock:
-            try:
-                time_label = get_time_label(now)
-                ctx = build_channel_context(channel_id)
-                role_name, role_desc = random.choice(THREAD_ROLES)
-
-                nanj_text = await run_with_typing(
-                    channel,
-                    generate_text(
-                        f"今は{time_label}の{now.strftime('%H:%M')}頃。"
-                        "誰も喋ってないスレに、日常のボヤきか軽い話題を1行で投げて。",
-                        context_logs=ctx,
-                        speaker="なんJ民",
-                        style=f"{role_name}: {role_desc}",
-                    ),
-                )
-                sent_bot = await send_alternate_message(channel, channel_id, "bot", nanj_text)
-
-                if sent_bot and WEBHOOK_URL and random.random() < 0.65:
-                    await asyncio.sleep(random.uniform(1.0, 2.5))
-                    r_name, r_desc = random.choice(THREAD_ROLES)
-                    gen_text = await generate_text(
-                        f"直前のレス「{nanj_text}」に対して、スレの別の住人として1行で反応して。",
-                        context_logs=build_channel_context(channel_id),
-                        speaker=GENJUMIN_NAME,
-                        style=f"{r_name}: {r_desc}",
-                    )
-                    await send_alternate_message(channel, channel_id, "webhook", gen_text)
-
-                save_cache()
-            except Exception as e:
-                print(f"AUTO TALK ERROR: {e}")
-
-
-def parse_hhmm(time_str: str) -> tuple[int, int] | None:
-    parts = time_str.strip().split(":")
-    if len(parts) != 2:
-        return None
+async def backfill_channel(channel: discord.abc.Messageable, limit: int = 40) -> None:
+    key = str(getattr(channel, "id", ""))
+    if not key or HISTORY_CACHE.get(key):
+        return
     try:
-        hour = int(parts[0])
-        minute = int(parts[1])
-    except ValueError:
-        return None
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return None
-    return hour, minute
+        msgs = []
+        async for m in channel.history(limit=limit):
+            if m.content:
+                msgs.append({
+                    "ts": m.created_at.astimezone(JST).isoformat(),
+                    "author": m.author.display_name,
+                    "content": m.content[:600],
+                    "is_bot": m.author.bot,
+                })
+        if msgs:
+            msgs.reverse()
+            HISTORY_CACHE[key] = msgs[-MAX_CACHE_PER_CHANNEL:]
+            save_json(CACHE_PATH, HISTORY_CACHE)
+    except Exception as e:
+        print(f"BACKFILL SKIP ({key}): {e}")
 
 
-@tree.command(name="トーク", description="なんJ民と原住民の自動トークを開始・終了する")
-@app_commands.describe(操作="開始 または 終了")
-@app_commands.choices(
-    操作=[
-        app_commands.Choice(name="開始", value="start"),
-        app_commands.Choice(name="終了", value="stop"),
-    ]
-)
-async def talk_command(
-    interaction: discord.Interaction,
-    操作: app_commands.Choice[str],
-):
-    channel = interaction.channel
-    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-        await interaction.response.send_message(
-            "テキストチャンネルかスレッドで使ってな。", ephemeral=True
-        )
+async def run_channel_turn(
+    channel: discord.abc.Messageable,
+    extra_instruction: str = "",
+    reply_to: discord.Message | None = None,
+) -> None:
+    channel_id = getattr(channel, "id", 0)
+    lock = CHANNEL_LOCKS[channel_id]
+
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout=5.0)
+    except asyncio.TimeoutError:
+        print(f"LOCK TIMEOUT: channel={channel_id}")
         return
 
-    channel_id = channel.id
-    if 操作.value == "stop":
-        stopped = stop_talk_mode(channel_id)
-        if stopped:
-            await interaction.response.send_message("🛑 トーク終了や。また呼んでな。")
-        else:
-            await interaction.response.send_message("今トーク中ちゃうで。", ephemeral=True)
-        return
+    stop_typing = asyncio.Event()
+    typing_task = asyncio.create_task(keep_typing_until(channel, stop_typing))
 
-    stop_talk_mode(channel_id)
-    await interaction.response.send_message(
-        "🎙️ トーク開始やで！止めるときは `/トーク 終了` か「トーク終了」って言ってな。"
-    )
-    TALK_TASKS[channel_id] = asyncio.create_task(talk_mode_loop(channel))
-
-
-@tree.command(name="アラーム", description="指定した時刻（JST・HH:MM）にアラームを鳴らす")
-@app_commands.describe(時刻="例: 07:30 や 23:00", メモ="アラーム内容（任意）")
-async def alarm_command(
-    interaction: discord.Interaction, 時刻: str, メモ: str = "時間やで"
-):
-    parsed = parse_hhmm(時刻)
-    if parsed is None:
-        await interaction.response.send_message(
-            "時刻は `07:30` みたいに24時間表記で入れてな。", ephemeral=True
-        )
-        return
-
-    channel = interaction.channel
-    if channel is None:
-        await interaction.response.send_message(
-            "このチャンネルではアラームを設定できんわ。", ephemeral=True
-        )
-        return
-
-    hour, minute = parsed
-    now = datetime.now(JST)
-    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if target <= now:
-        target += timedelta(days=1)
-
-    channel_id = interaction.channel_id or 0
-    old_task = ALARM_TASKS.get(channel_id)
-    if old_task and not old_task.done():
-        old_task.cancel()
-
-    async def alarm_worker():
+    try:
+        await backfill_channel(channel)
+        role = pick_next_role(channel_id)
+        prompt = build_prompt(channel_id, role, extra_instruction=extra_instruction)
+        reply_text = await generate_with_retry(prompt)
+        await send_as_role(channel, reply_text, role["name"], reply_to=reply_to)
+        append_history(channel_id, role["name"], reply_text, is_bot=True)
+    except Exception as e:
+        print(f"TURN ERROR channel={channel_id}: {e}")
+    finally:
+        stop_typing.set()
+        typing_task.cancel()
         try:
-            delay = (target - datetime.now(JST)).total_seconds()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            await channel.send(f"⏰ アラームや！ **{target.strftime('%H:%M')}** — {メモ}")
+            await typing_task
         except asyncio.CancelledError:
             pass
-        except Exception as e:
-            print(f"ALARM ERROR: {e}")
-
-    ALARM_TASKS[channel_id] = asyncio.create_task(alarm_worker())
-    await interaction.response.send_message(
-        f"⏰ {target.strftime('%m/%d %H:%M')}（JST）にセットしたで: {メモ}",
-        ephemeral=True,
-    )
+        if lock.locked():
+            lock.release()
 
 
-@tree.command(name="振り返り", description="このチャンネルの直近ログをなんJ風にまとめる")
-@app_commands.describe(件数="読み込む直近メッセージ数（10〜100、既定40）")
-async def recap_command(
-    interaction: discord.Interaction,
-    件数: app_commands.Range[int, 10, 100] = 40,
-):
-    channel = interaction.channel
-    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
-        await interaction.response.send_message(
-            "テキストチャンネルかスレッドで使ってな。", ephemeral=True
-        )
-        return
+# =========================================================
+# スケジュール送信処理
+# =========================================================
+async def send_daily_schedule_task(channel: discord.abc.Messageable, item: dict, date_str: str) -> None:
+    ch_id = getattr(channel, "id", 0)
+    await channel.send(item["greeting"])
+    append_history(ch_id, "なんJ民", item["greeting"], is_bot=True)
 
-    await interaction.response.defer(thinking=True)
-
-    try:
-        cached = list(ALL_LOGS.get(channel.id, ()))
-        if cached:
-            lines = cached[-件数:]
-        else:
-            lines = []
-            async for msg in channel.history(limit=件数):
-                text = (msg.content or "").strip()
-                if not text:
-                    continue
-                author = "なんJ民" if msg.author.bot else msg.author.display_name
-                lines.append(f"{author}: {text[:200]}")
-            lines.reverse()
-
-        if not lines:
-            await interaction.followup.send("振り返れるログがまだないで。")
-            return
-
-        log_text = "\n".join(lines)
-        summary = await run_with_typing(
-            channel,
-            generate_text(
-                f"以下のチャットログを3〜5行でサクッと振り返って。説教くさくせず、要点と軽いツッコミだけにして。\n\n{log_text}",
-                speaker="なんJ民",
-                force_long=True,
-            ),
-        )
-        await interaction.followup.send(f"📝 **直近{len(lines)}件の振り返り**\n{summary}")
-    except discord.Forbidden:
-        await interaction.followup.send("履歴を読む権限が足りへんわ。チャンネル権限を確認してな。")
-    except Exception as e:
-        print(f"RECAP ERROR: {e}")
-        await interaction.followup.send("振り返りの生成に失敗したわ。")
-
-
-@tree.command(name="息抜き", description="短い気分転換・お題・ストレッチを1つ投げる")
-async def break_command(interaction: discord.Interaction):
-    channel = interaction.channel
-    await interaction.response.defer(thinking=True)
-
-    try:
-        ctx = build_channel_context(interaction.channel_id or 0)
-        coro = generate_text(
-            "作業や勉強の合間の息抜きを1つだけ提案して。伸び・水分補給・小ネタ・軽いお題のどれかを短く1行で。",
-            context_logs=ctx,
-            speaker="なんJ民",
-        )
-        if channel is not None:
-            idea = await run_with_typing(channel, coro)
-        else:
-            idea = await coro
-        await interaction.followup.send(f"🍵 {idea}")
-    except Exception as e:
-        print(f"BREAK ERROR: {e}")
-        await interaction.followup.send("息抜きのネタ出しに失敗したわ。とりあえず伸びしとけ。")
-
-
-@bot.event
-async def on_ready():
-    global BACKFILL_TASK, AUTO_TALK_TASK
-    print(
-        f"WEBHOOK_URL set: {bool(WEBHOOK_URL)} | "
-        f"EXTRA_ALTERNATE_ROUNDS={EXTRA_ALTERNATE_ROUNDS} | "
-        f"AUTO_TALK={AUTO_TALK_MIN_MINUTES}-{AUTO_TALK_MAX_MINUTES}min | "
-        f"TALK_INTERVAL={TALK_MIN_SECONDS}-{TALK_MAX_SECONDS}s"
-    )
-    try:
-        synced = await tree.sync()
-        print(f"Logged in as {bot.user} | Synced {len(synced)} slash commands")
-    except Exception as e:
-        print(f"COMMAND SYNC ERROR: {e}")
-        print(f"Logged in as {bot.user}")
-
-    if BACKFILL_TASK is None or BACKFILL_TASK.done():
-        BACKFILL_TASK = asyncio.create_task(backfill_all_logs())
-
-    if AUTO_TALK_TASK is None or AUTO_TALK_TASK.done():
-        AUTO_TALK_TASK = asyncio.create_task(auto_talk_loop())
-
-
-@bot.event
-async def on_message(message: discord.Message):
-    global LAST_ACTIVE_CHANNEL_ID, LAST_MESSAGE_TIME
-    if message.author.bot or message.webhook_id is not None:
-        return
-
-    content = message.content.strip()
-    if not content:
-        return
-
-    channel_id = message.channel.id
-    LAST_ACTIVE_CHANNEL_ID = channel_id
-    LAST_MESSAGE_TIME = asyncio.get_running_loop().time()
-
-    if content in ("トーク終了", "トークストップ", "終了"):
-        if stop_talk_mode(channel_id):
-            await message.channel.send("🛑 トーク終了や。また呼んでな。")
-            return
-
-    author_line = f"{message.author.display_name}: {content[:300]}"
-    ALL_LOGS[channel_id].append(author_line)
-
-    lock = CHANNEL_LOCKS[channel_id]
-    if lock.locked():
-        return
-
-    is_long = wants_long_reply(content)
-
-    async with lock:
+    task_msg = await channel.send(f"📋 **{date_str}**\n{item['task_text']}")
+    if item.get("track", True):
         try:
-            # 1. なんJ民（Bot本体）が1レス
-            ctx = build_channel_context(channel_id)
-            r1_name, r1_desc = random.choice(THREAD_ROLES)
-            nanj_reply = await run_with_typing(
-                message.channel,
-                generate_text(
-                    f"スレ主の発言: {content}",
-                    context_logs=ctx,
-                    speaker="なんJ民",
-                    style=f"{r1_name}: {r1_desc}",
-                    force_long=is_long,
-                ),
-            )
-            sent_bot = await send_alternate_message(
-                message.channel, channel_id, "bot", nanj_reply
-            )
-
-            # 2. 原住民（Webhook）が1レス（交互）
-            if sent_bot and WEBHOOK_URL and not is_long:
-                await asyncio.sleep(random.uniform(1.0, 2.2))
-                r2_name, r2_desc = random.choice(THREAD_ROLES)
-                gen_reply = await generate_text(
-                    f"スレ主の発言「{content}」と直前のレス「{nanj_reply}」への別レスとして1行で反応して。",
-                    context_logs=build_channel_context(channel_id),
-                    speaker=GENJUMIN_NAME,
-                    style=f"{r2_name}: {r2_desc}",
-                )
-                sent_wh = await send_alternate_message(
-                    message.channel, channel_id, "webhook", gen_reply
-                )
-
-                # 3. 任意で交互に1往復だけ追加（Bot→Webhookの順で連投なし）
-                if sent_wh and EXTRA_ALTERNATE_ROUNDS > 0:
-                    for _ in range(EXTRA_ALTERNATE_ROUNDS):
-                        await asyncio.sleep(random.uniform(1.2, 2.5))
-                        r3_name, r3_desc = random.choice(THREAD_ROLES)
-                        bot_extra = await generate_text(
-                            f"スレの続きとして1行で軽く反応して。",
-                            context_logs=build_channel_context(channel_id),
-                            speaker="なんJ民",
-                            style=f"{r3_name}: {r3_desc}",
-                        )
-                        if not await send_alternate_message(
-                            message.channel, channel_id, "bot", bot_extra
-                        ):
-                            break
-                        await asyncio.sleep(random.uniform(1.2, 2.5))
-                        r4_name, r4_desc = random.choice(THREAD_ROLES)
-                        wh_extra = await generate_text(
-                            f"直前のレス「{bot_extra}」に1行で軽く返して。",
-                            context_logs=build_channel_context(channel_id),
-                            speaker=GENJUMIN_NAME,
-                            style=f"{r4_name}: {r4_desc}",
-                        )
-                        if not await send_alternate_message(
-                            message.channel, channel_id, "webhook", wh_extra
-                        ):
-                            break
-
-            save_cache()
+            await task_msg.add_reaction("✅")
+            await task_msg.add_reaction("❌")
         except Exception as e:
-            print(f"REPLY ERROR: {e}")
+            print(f"ADD REACTION ERROR: {e}")
+
+        SCHEDULE_DATA["pending_messages"][str(task_msg.id)] = {
+            "task_id": item["id"],
+            "date": date_str,
+            "task_text": item["task_text"],
+        }
+
+    SCHEDULE_DATA["last_fired"][f"{item['id']}:{date_str}"] = date_str
+    save_schedule_data()
 
 
-async def main():
-    async with bot:
-        await bot.start(DISCORD_TOKEN)
+# =========================================================
+# バックグラウンドループ
+# =========================================================
+async def auto_talk_loop() -> None:
+    await client.wait_until_ready()
+    while not client.is_closed():
+        await asyncio.sleep(AUTO_TALK_INTERVAL_SEC)
+        if not AUTO_TALK_ENABLED:
+            continue
+        for cid_str in list(HISTORY_CACHE.keys()):
+            ch = client.get_channel(int(cid_str))
+            if isinstance(ch, (discord.TextChannel, discord.Thread)):
+                await run_channel_turn(ch, extra_instruction="自発的に息抜き・雑談・煽りネタを1つ投下しろ。")
+                await asyncio.sleep(3.0)
+
+
+async def schedule_and_alarm_loop() -> None:
+    await client.wait_until_ready()
+    while not client.is_closed():
+        now = datetime.now(JST)
+        date_str = now.strftime("%Y-%m-%d")
+        stamp = now.strftime("%Y-%m-%d %H:%M")
+        weekday = now.weekday()
+
+        cid = SCHEDULE_DATA.get("channel_id")
+        if cid:
+            ch = client.get_channel(int(cid))
+            if isinstance(ch, (discord.TextChannel, discord.Thread)):
+                for item in DAILY_SCHEDULE:
+                    allowed_days = item.get("days")
+                    if allowed_days is not None and weekday not in allowed_days:
+                        continue
+                    fire_key = f"{item['id']}:{date_str}"
+                    if (
+                        item["hour"] == now.hour
+                        and item["minute"] == now.minute
+                        and fire_key not in SCHEDULE_DATA["last_fired"]
+                    ):
+                        await send_daily_schedule_task(ch, item, date_str)
+
+        for alarm in ALARMS:
+            if alarm["hour"] == now.hour and alarm["minute"] == now.minute and alarm["last_fired"] != stamp:
+                alarm["last_fired"] = stamp
+                ch = client.get_channel(alarm["channel_id"])
+                if isinstance(ch, (discord.TextChannel, discord.Thread)):
+                    await run_channel_turn(
+                        ch,
+                        extra_instruction=f"アラーム通知:「{alarm['label']}」の時間や。なんJ民らしく煽りつつ知らせろ。",
+                    )
+        await asyncio.sleep(20)
+
+
+# =========================================================
+# イベント・リアクション記録
+# =========================================================
+@client.event
+async def on_ready() -> None:
+    HISTORY_CACHE.update(load_json(CACHE_PATH, {}))
+    load_schedule_data()
+    try:
+        await tree.sync()
+    except Exception as e:
+        print(f"TREE SYNC ERROR: {e}")
+    client.loop.create_task(auto_talk_loop())
+    client.loop.create_task(schedule_and_alarm_loop())
+    print(f"LOGGED IN: {client.user}")
+
+
+@client.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
+    if client.user and payload.user_id == client.user.id:
+        return
+
+    meta = SCHEDULE_DATA["pending_messages"].get(str(payload.message_id))
+    if not meta:
+        return
+
+    emoji = str(payload.emoji)
+    if emoji not in ("✅", "❌"):
+        return
+
+    status = "done" if emoji == "✅" else "skip"
+    now_iso = datetime.now(JST).isoformat()
+
+    records = SCHEDULE_DATA["records"]
+    updated = False
+    for r in records:
+        if r["date"] == meta["date"] and r["task_id"] == meta["task_id"]:
+            r["status"] = status
+            r["ts"] = now_iso
+            updated = True
+            break
+    if not updated:
+        records.append({
+            "date": meta["date"],
+            "task_id": meta["task_id"],
+            "status": status,
+            "ts": now_iso,
+        })
+    save_schedule_data()
+
+    ch = client.get_channel(payload.channel_id)
+    if isinstance(ch, (discord.TextChannel, discord.Thread)):
+        if status == "done":
+            await ch.send(f"✅ {meta['date']}（{meta['task_id']}）記録したで！そのままいけ")
+        else:
+            await ch.send(f"❌ {meta['date']}（{meta['task_id']}）スキップ記録。水だけでも飲んどけ〜")
+
+
+@client.event
+async def on_message(message: discord.Message) -> None:
+    if message.author.bot or not message.content:
+        return
+
+    append_history(message.channel.id, message.author.display_name, message.content, is_bot=False)
+    asyncio.create_task(
+        run_channel_turn(
+            message.channel,
+            extra_instruction=f"直前のユーザー発言「{message.content[:300]}」に反応しろ。",
+            reply_to=message,
+        )
+    )
+
+
+# =========================================================
+# スラッシュコマンド
+# =========================================================
+@tree.command(name="スケジュール設定", description="スケジュール通知を送るチャンネルをここに設定する")
+async def cmd_set_schedule(interaction: discord.Interaction) -> None:
+    SCHEDULE_DATA["channel_id"] = interaction.channel_id
+    save_schedule_data()
+    await interaction.response.send_message(
+        "このチャンネルをスケジュール通知先に設定したで！", ephemeral=True
+    )
+
+
+@tree.command(name="記録", description="直近のタスク達成記録（✅/❌）を確認する")
+async def cmd_records(interaction: discord.Interaction) -> None:
+    records = SCHEDULE_DATA.get("records", [])[-20:]
+    if not records:
+        await interaction.response.send_message("まだ記録がないで。", ephemeral=True)
+        return
+
+    done_cnt = sum(1 for r in records if r["status"] == "done")
+    skip_cnt = sum(1 for r in records if r["status"] == "skip")
+    lines = [
+        f"{r['date']} [{r['task_id']}] : {'✅' if r['status'] == 'done' else '❌'}"
+        for r in reversed(records)
+    ]
+    body = f"**直近記録**（✅ {done_cnt} / ❌ {skip_cnt}）\n" + "\n".join(lines)
+    await interaction.response.send_message(body, ephemeral=True)
+
+
+@tree.command(name="テスト起床", description="今すぐ5時起床メッセージと✅/❌タスクをテスト送信する")
+async def cmd_test_wake(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(ephemeral=True)
+    date_str = datetime.now(JST).strftime("%Y-%m-%d")
+    await send_daily_schedule_task(interaction.channel, DAILY_SCHEDULE[0], date_str)
+    await interaction.followup.send("テスト送信したで！", ephemeral=True)
+
+
+@tree.command(name="トーク", description="なんJスレのトークを1レス進める")
+@app_commands.describe(お題="振りたいネタ（任意）")
+async def cmd_talk(interaction: discord.Interaction, お題: str = "") -> None:
+    await interaction.response.defer(thinking=True)
+    extra = f"お題「{お題}」でスレを進めろ。" if お題 else "今の流れで1レス進めろ。"
+    await run_channel_turn(interaction.channel, extra_instruction=extra)
+    await interaction.followup.send("投下したで", ephemeral=True)
+
+
+@tree.command(name="振り返り", description="直近ログをなんJ風に振り返る")
+async def cmd_recap(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(thinking=True)
+    await run_channel_turn(interaction.channel, extra_instruction="直近ログを3〜5行で皮肉まじりに総括しろ。")
+    await interaction.followup.send("振り返り完了", ephemeral=True)
+
+
+@tree.command(name="息抜き", description="息抜きネタを1つ出す")
+async def cmd_break(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(thinking=True)
+    await run_channel_turn(interaction.channel, extra_instruction="作業の息抜きになるくだらない雑談・ミニネタを1つ出せ。")
+    await interaction.followup.send("息抜き投下", ephemeral=True)
+
+
+@tree.command(name="アラーム", description="JSTで指定時刻アラームを設定する")
+@app_commands.describe(時="0-23", 分="0-59", ラベル="通知内容")
+async def cmd_alarm(interaction: discord.Interaction, 時: int, 分: int, ラベル: str = "時間やぞ") -> None:
+    if not (0 <= 時 <= 23 and 0 <= 分 <= 59):
+        await interaction.response.send_message("時刻が不正や（0-23時, 0-59分）", ephemeral=True)
+        return
+    ALARMS.append({
+        "channel_id": interaction.channel_id,
+        "hour": 時,
+        "minute": 分,
+        "label": ラベル,
+        "last_fired": "",
+    })
+    await interaction.response.send_message(f"{時:02d}:{分:02d} JST に「{ラベル}」をセットしたで", ephemeral=True)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    client.run(DISCORD_TOKEN)
