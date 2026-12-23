@@ -1,6 +1,7 @@
 import os
 import json
 import asyncio
+import random
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -14,7 +15,39 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 
 JST = ZoneInfo("Asia/Tokyo")
-DISPLAY_NAME = "原住民"
+
+# 増やしたいメンバー一覧（環境変数 MEMBERS_JSON で上書き可能）
+DEFAULT_MEMBERS = [
+    {"name": "原住民", "style": "短めでテンポよく、自然体"},
+    {"name": "原住民（野次馬）", "style": "ひと言ツッコミ多め"},
+    {"name": "原住民（夜更かし）", "style": "だるそうに気だるい"},
+    {"name": "原住民（物知り枠）", "style": "豆知識を雑に挟む"},
+    {"name": "原住民（煽り耐性ゼロ）", "style": "すぐ慌てる・リアクション大きめ"},
+]
+
+
+def load_members() -> list[dict[str, str]]:
+    raw = os.environ.get("MEMBERS_JSON", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list) and parsed:
+                cleaned = []
+                for item in parsed:
+                    if isinstance(item, dict) and item.get("name"):
+                        cleaned.append({
+                            "name": str(item["name"]).strip()[:80],
+                            "style": str(item.get("style", "短めでテンポよく、自然体")).strip()[:120],
+                        })
+                if cleaned:
+                    return cleaned
+        except Exception as e:
+            print(f"MEMBERS_JSON ERROR: {e}")
+    return DEFAULT_MEMBERS
+
+
+MEMBERS = load_members()
+LAST_MEMBER_INDEX: dict[int, int] = {}
 
 MAX_MESSAGES_PER_CHANNEL = int(os.environ.get("MAX_HISTORY_PER_CHANNEL", "2000"))
 MAX_PROMPT_LOG_CHARS = int(os.environ.get("MAX_PROMPT_LOG_CHARS", "12000"))
@@ -32,6 +65,16 @@ CHANNEL_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 ALL_LOGS: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=MAX_MESSAGES_PER_CHANNEL))
 HISTORY_READY = False
 BACKFILL_TASK: asyncio.Task | None = None
+
+
+def pick_member(channel_id: int) -> dict[str, str]:
+    if len(MEMBERS) == 1:
+        return MEMBERS[0]
+    prev = LAST_MEMBER_INDEX.get(channel_id, -1)
+    candidates = [i for i in range(len(MEMBERS)) if i != prev]
+    idx = random.choice(candidates)
+    LAST_MEMBER_INDEX[channel_id] = idx
+    return MEMBERS[idx]
 
 
 def save_cache():
@@ -98,7 +141,7 @@ async def backfill_all_logs():
                     text = (msg.content or "").strip()
                     if not text:
                         continue
-                    author = DISPLAY_NAME if msg.author.bot else msg.author.display_name
+                    author = MEMBERS[0]["name"] if msg.author.bot else msg.author.display_name
                     lines.append(f"{author}: {text[:300]}")
                 lines.reverse()
                 if lines:
@@ -117,9 +160,15 @@ async def backfill_all_logs():
     print(f"Backfill complete: {total_channels} channels, {total_msgs} messages")
 
 
-async def generate_nanj_text(prompt: str, context_logs: str = "") -> str:
+async def generate_nanj_text(
+    prompt: str,
+    context_logs: str = "",
+    member: dict[str, str] | None = None,
+) -> str:
+    m = member or MEMBERS[0]
     system_instruction = (
-        f"あなたは「{DISPLAY_NAME}」というなんJ民風のAIです。"
+        f"あなたは「{m['name']}」というなんJ民風のAIです。"
+        f"口調・キャラの方向性: {m['style']}。"
         "短めでテンポよく、煽りすぎず自然体で返答してください。"
         "渡された過去ログの文脈やノリを踏まえつつ、不自然に過去を捏造しないでください。"
     )
@@ -137,12 +186,12 @@ async def generate_nanj_text(prompt: str, context_logs: str = "") -> str:
     return text[:1900] if text else "なんや、うまく言葉が出てこんわ"
 
 
-async def send_via_webhook(content: str) -> bool:
+async def send_via_webhook(content: str, username: str) -> bool:
     if not WEBHOOK_URL:
         return False
     payload = {
         "content": content,
-        "username": DISPLAY_NAME,
+        "username": username,
     }
     async with aiohttp.ClientSession() as session:
         async with session.post(WEBHOOK_URL, json=payload) as resp:
@@ -153,9 +202,14 @@ async def send_via_webhook(content: str) -> bool:
             return False
 
 
-async def send_channel_or_webhook(channel: discord.abc.Messageable, content: str):
+async def send_channel_or_webhook(
+    channel: discord.abc.Messageable,
+    content: str,
+    username: str | None = None,
+):
+    name = username or MEMBERS[0]["name"]
     if WEBHOOK_URL:
-        sent = await send_via_webhook(content)
+        sent = await send_via_webhook(content, username=name)
         if sent:
             return
     await channel.send(content)
@@ -233,7 +287,9 @@ async def alarm_command(
             if delay > 0:
                 await asyncio.sleep(delay)
             await send_channel_or_webhook(
-                channel, f"⏰ アラームや！ **{target.strftime('%H:%M')}** — {メモ}"
+                channel,
+                f"⏰ アラームや！ **{target.strftime('%H:%M')}** — {メモ}",
+                username=MEMBERS[0]["name"],
             )
         except asyncio.CancelledError:
             pass
@@ -272,7 +328,7 @@ async def recap_command(
                 text = (msg.content or "").strip()
                 if not text:
                     continue
-                author = DISPLAY_NAME if msg.author.bot else msg.author.display_name
+                author = MEMBERS[0]["name"] if msg.author.bot else msg.author.display_name
                 lines.append(f"{author}: {text[:200]}")
             lines.reverse()
 
@@ -284,7 +340,8 @@ async def recap_command(
         summary = await run_with_typing(
             channel,
             generate_nanj_text(
-                f"以下のチャットログを3〜5行でサクッと振り返って。説教くさくせず、要点と軽いツッコミだけにして。\n\n{log_text}"
+                f"以下のチャットログを3〜5行でサクッと振り返って。説教くさくせず、要点と軽いツッコミだけにして。\n\n{log_text}",
+                member=MEMBERS[0],
             ),
         )
         await interaction.followup.send(f"📝 **直近{len(lines)}件の振り返り**\n{summary}")
@@ -305,6 +362,7 @@ async def break_command(interaction: discord.Interaction):
         coro = generate_nanj_text(
             "作業や勉強の合間の息抜きを1つだけ提案して。伸び・水分補給・小ネタ・軽いお題のどれかを短く2〜3行で。",
             context_logs=ctx,
+            member=MEMBERS[0],
         )
         if channel is not None:
             idea = await run_with_typing(channel, coro)
@@ -349,14 +407,19 @@ async def on_message(message: discord.Message):
 
     async with lock:
         try:
+            member = pick_member(channel_id)
             ctx = build_channel_context(channel_id)
             reply = await run_with_typing(
                 message.channel,
-                generate_nanj_text(f"ユーザーの発言: {content}", context_logs=ctx),
+                generate_nanj_text(
+                    f"ユーザーの発言: {content}",
+                    context_logs=ctx,
+                    member=member,
+                ),
             )
-            ALL_LOGS[channel_id].append(f"{DISPLAY_NAME}: {reply[:300]}")
+            ALL_LOGS[channel_id].append(f"{member['name']}: {reply[:300]}")
             save_cache()
-            await send_channel_or_webhook(message.channel, reply)
+            await send_channel_or_webhook(message.channel, reply, username=member["name"])
         except Exception as e:
             print(f"REPLY ERROR: {e}")
 
