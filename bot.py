@@ -18,13 +18,19 @@ JST = ZoneInfo("Asia/Tokyo")
 
 # 原住民の名前（固定）
 GENJUMIN_NAME = "原住民"
-# 呼び出し語
 GENJUMIN_CALL_KEYWORD = "原住民"
-# 通常の会話で、なんJ民と一緒に原住民も出てくる確率（0.0〜1.0、既定30%）
 GENJUMIN_PROBABILITY = float(os.environ.get("GENJUMIN_PROBABILITY", "0.30"))
-
-# WebhookアイコンURL（Webhook設定側のアイコンを使う場合は空でもOK）
 GENJUMIN_AVATAR_URL = os.environ.get("GENJUMIN_AVATAR_URL", "").strip()
+
+# 自主発言の間隔（分）
+AUTO_TALK_MIN_MINUTES = int(os.environ.get("AUTO_TALK_MIN_MINUTES", "45"))
+AUTO_TALK_MAX_MINUTES = int(os.environ.get("AUTO_TALK_MAX_MINUTES", "120"))
+AUTO_TALK_QUIET_START = int(os.environ.get("AUTO_TALK_QUIET_START", "-1"))
+AUTO_TALK_QUIET_END = int(os.environ.get("AUTO_TALK_QUIET_END", "-1"))
+
+# /トーク モードの会話間隔（秒）
+TALK_MIN_SECONDS = int(os.environ.get("TALK_MIN_SECONDS", "15"))
+TALK_MAX_SECONDS = int(os.environ.get("TALK_MAX_SECONDS", "30"))
 
 MAX_MESSAGES_PER_CHANNEL = int(os.environ.get("MAX_HISTORY_PER_CHANNEL", "2000"))
 MAX_PROMPT_LOG_CHARS = int(os.environ.get("MAX_PROMPT_LOG_CHARS", "12000"))
@@ -38,14 +44,41 @@ tree = app_commands.CommandTree(bot)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 ALARM_TASKS: dict[int, asyncio.Task] = {}
+TALK_TASKS: dict[int, asyncio.Task] = {}
 CHANNEL_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 ALL_LOGS: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=MAX_MESSAGES_PER_CHANNEL))
+LAST_ACTIVE_CHANNEL_ID: int | None = None
+LAST_MESSAGE_TIME: float = 0.0
+
 HISTORY_READY = False
 BACKFILL_TASK: asyncio.Task | None = None
+AUTO_TALK_TASK: asyncio.Task | None = None
 
 
 def wants_long_reply(text: str) -> bool:
     return ("長文" in text) or ("具体的に" in text)
+
+
+def is_quiet_hour(now: datetime) -> bool:
+    if AUTO_TALK_QUIET_START < 0 or AUTO_TALK_QUIET_END < 0:
+        return False
+    h = now.hour
+    if AUTO_TALK_QUIET_START < AUTO_TALK_QUIET_END:
+        return AUTO_TALK_QUIET_START <= h < AUTO_TALK_QUIET_END
+    return h >= AUTO_TALK_QUIET_START or h < AUTO_TALK_QUIET_END
+
+
+def get_time_label(now: datetime) -> str:
+    h = now.hour
+    if 5 <= h < 10:
+        return "朝"
+    if 10 <= h < 15:
+        return "昼"
+    if 15 <= h < 18:
+        return "夕方"
+    if 18 <= h < 23:
+        return "夜"
+    return "深夜"
 
 
 def save_cache():
@@ -90,7 +123,7 @@ def build_channel_context(channel_id: int) -> str:
 
 
 async def backfill_all_logs():
-    global HISTORY_READY
+    global HISTORY_READY, LAST_ACTIVE_CHANNEL_ID
     load_cache()
     total_channels = 0
     total_msgs = 0
@@ -105,6 +138,9 @@ async def backfill_all_logs():
             perms = ch.permissions_for(me) if (me and hasattr(ch, "permissions_for")) else None
             if perms and not (perms.read_messages and perms.read_message_history):
                 continue
+
+            if LAST_ACTIVE_CHANNEL_ID is None and isinstance(ch, discord.TextChannel):
+                LAST_ACTIVE_CHANNEL_ID = ch.id
 
             lines: list[str] = []
             try:
@@ -187,7 +223,6 @@ async def send_genjumin_webhook(content: str) -> bool:
             body = await resp.text()
             print(f"WEBHOOK ERROR ({resp.status}): {body[:200]}")
 
-    # avatar_url が弾かれた場合だけアイコンなしで再試行
     if GENJUMIN_AVATAR_URL:
         fallback_payload = {"content": content, "username": GENJUMIN_NAME}
         async with aiohttp.ClientSession() as session:
@@ -221,6 +256,166 @@ async def run_with_typing(channel: discord.abc.Messageable, coro):
             await typing_task
 
 
+async def talk_mode_loop(channel: discord.TextChannel | discord.Thread):
+    channel_id = channel.id
+    next_speaker = "なんJ民"
+    try:
+        while not bot.is_closed():
+            lock = CHANNEL_LOCKS[channel_id]
+            if not lock.locked():
+                async with lock:
+                    try:
+                        ctx = build_channel_context(channel_id)
+                        now = datetime.now(JST)
+                        time_label = get_time_label(now)
+
+                        if next_speaker == "なんJ民":
+                            prompt = (
+                                f"今はトークモード中（{time_label}の{now.strftime('%H:%M')}頃）。"
+                                "ユーザーは受け身で聞いている。"
+                                "直近の会話の流れを拾うか、新しいゆるい話題を振って、"
+                                "1〜2行で自然に話しかけて。"
+                            )
+                            text = await run_with_typing(
+                                channel,
+                                generate_text(
+                                    prompt,
+                                    context_logs=ctx,
+                                    speaker="なんJ民",
+                                    style="短めでテンポよく、自然体で話題を広げる",
+                                ),
+                            )
+                            await channel.send(text)
+                            ALL_LOGS[channel_id].append(f"なんJ民: {text[:300]}")
+                            save_cache()
+                            next_speaker = GENJUMIN_NAME
+                        else:
+                            if WEBHOOK_URL:
+                                prompt = (
+                                    "今はトークモード中。ユーザーは受け身で聞いている。"
+                                    "直前のなんJ民の発言や会話の流れに軽くツッコミ・相槌を入れつつ、"
+                                    "自分からもひとこと話題を足して1〜2行で返して。"
+                                )
+                                text = await generate_text(
+                                    prompt,
+                                    context_logs=ctx,
+                                    speaker=GENJUMIN_NAME,
+                                    style="ひと言ツッコミや相槌が得意な別のなんJ民",
+                                )
+                                sent = await send_genjumin_webhook(text)
+                                if sent:
+                                    ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {text[:300]}")
+                                    save_cache()
+                            next_speaker = "なんJ民"
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        print(f"TALK MODE ERROR: {e}")
+
+            wait_sec = random.randint(
+                max(5, TALK_MIN_SECONDS),
+                max(TALK_MIN_SECONDS, TALK_MAX_SECONDS),
+            )
+            await asyncio.sleep(wait_sec)
+    except asyncio.CancelledError:
+        pass
+
+
+def stop_talk_mode(channel_id: int) -> bool:
+    task = TALK_TASKS.pop(channel_id, None)
+    if task and not task.done():
+        task.cancel()
+        return True
+    return False
+
+
+async def auto_talk_loop():
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        min_sec = max(60, AUTO_TALK_MIN_MINUTES * 60)
+        max_sec = max(min_sec, AUTO_TALK_MAX_MINUTES * 60)
+        wait_sec = random.randint(min_sec, max_sec)
+        await asyncio.sleep(wait_sec)
+
+        now = datetime.now(JST)
+        if is_quiet_hour(now):
+            continue
+
+        channel_id = LAST_ACTIVE_CHANNEL_ID
+        if channel_id is None:
+            continue
+
+        # /トーク モード中のチャンネルはそちらに任せる
+        active_talk = TALK_TASKS.get(channel_id)
+        if active_talk and not active_talk.done():
+            continue
+
+        channel = bot.get_channel(channel_id)
+        if channel is None or not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            continue
+
+        lock = CHANNEL_LOCKS[channel_id]
+        if lock.locked():
+            continue
+
+        async with lock:
+            try:
+                time_label = get_time_label(now)
+                topic_type = random.choice([
+                    "何気ない日常のひとコマ報告（眠い・腹減った・スマホいじってた・外寒い等）",
+                    "ふと思いついた軽い疑問や話題振り",
+                    "くだらない独り言や小ボケ",
+                    "チャンネルの最近の空気や過去ログに軽く触れるひとこと",
+                ])
+                ctx = build_channel_context(channel_id)
+                solo_genjumin = bool(WEBHOOK_URL) and (random.random() < 0.30)
+
+                if solo_genjumin:
+                    text = await generate_text(
+                        f"今は{time_label}の{now.strftime('%H:%M')}頃。"
+                        f"誰も喋っていないので、自分から気まぐれに{topic_type}を1〜2行でボソッと投げて。"
+                        "質問攻めにせず、聞き流せるゆるい感じで。",
+                        context_logs=ctx,
+                        speaker=GENJUMIN_NAME,
+                        style="ひと言ツッコミやボヤきが得意ななんJ民",
+                    )
+                    sent = await send_genjumin_webhook(text)
+                    if sent:
+                        ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {text[:300]}")
+                        save_cache()
+                else:
+                    nanj_text = await run_with_typing(
+                        channel,
+                        generate_text(
+                            f"今は{time_label}の{now.strftime('%H:%M')}頃。"
+                            f"誰も喋っていないので、自分から気まぐれに{topic_type}を1〜2行で投げて。"
+                            "返事を強要せず、受け身で眺めてても楽しいゆるい感じで。",
+                            context_logs=ctx,
+                            speaker="なんJ民",
+                            style="短めでテンポよく、自然体",
+                        ),
+                    )
+                    await channel.send(nanj_text)
+                    ALL_LOGS[channel_id].append(f"なんJ民: {nanj_text[:300]}")
+
+                    if WEBHOOK_URL and random.random() < GENJUMIN_PROBABILITY:
+                        await asyncio.sleep(random.uniform(1.0, 2.5))
+                        ctx_after = build_channel_context(channel_id)
+                        gen_text = await generate_text(
+                            f"直前のなんJ民の独り言「{nanj_text}」に対して、横から1行で軽くツッコむか乗っかって。",
+                            context_logs=ctx_after,
+                            speaker=GENJUMIN_NAME,
+                            style="ひと言ツッコミや相槌が得意な別のなんJ民",
+                        )
+                        sent = await send_genjumin_webhook(gen_text)
+                        if sent:
+                            ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {gen_text[:300]}")
+
+                    save_cache()
+            except Exception as e:
+                print(f"AUTO TALK ERROR: {e}")
+
+
 def parse_hhmm(time_str: str) -> tuple[int, int] | None:
     parts = time_str.strip().split(":")
     if len(parts) != 2:
@@ -233,6 +428,42 @@ def parse_hhmm(time_str: str) -> tuple[int, int] | None:
     if not (0 <= hour <= 23 and 0 <= minute <= 59):
         return None
     return hour, minute
+
+
+@tree.command(name="トーク", description="なんJ民と原住民の自動トークを開始・終了する")
+@app_commands.describe(操作="開始 または 終了")
+@app_commands.choices(
+    操作=[
+        app_commands.Choice(name="開始", value="start"),
+        app_commands.Choice(name="終了", value="stop"),
+    ]
+)
+async def talk_command(
+    interaction: discord.Interaction,
+    操作: app_commands.Choice[str],
+):
+    channel = interaction.channel
+    if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+        await interaction.response.send_message(
+            "テキストチャンネルかスレッドで使ってな。", ephemeral=True
+        )
+        return
+
+    channel_id = channel.id
+    if 操作.value == "stop":
+        stopped = stop_talk_mode(channel_id)
+        if stopped:
+            await interaction.response.send_message("🛑 トーク終了や。また呼んでな。")
+        else:
+            await interaction.response.send_message("今トーク中ちゃうで。", ephemeral=True)
+        return
+
+    # start
+    stop_talk_mode(channel_id)
+    await interaction.response.send_message(
+        "🎙️ トーク開始やで！適当に聞き流しててええし、止めたいときは `/トーク 終了` か「トーク終了」って言ってな。"
+    )
+    TALK_TASKS[channel_id] = asyncio.create_task(talk_mode_loop(channel))
 
 
 @tree.command(name="アラーム", description="指定した時刻（JST・HH:MM）にアラームを鳴らす")
@@ -357,8 +588,13 @@ async def break_command(interaction: discord.Interaction):
 
 @bot.event
 async def on_ready():
-    global BACKFILL_TASK
-    print(f"WEBHOOK_URL set: {bool(WEBHOOK_URL)} | GENJUMIN_PROBABILITY={GENJUMIN_PROBABILITY}")
+    global BACKFILL_TASK, AUTO_TALK_TASK
+    print(
+        f"WEBHOOK_URL set: {bool(WEBHOOK_URL)} | "
+        f"GENJUMIN_PROBABILITY={GENJUMIN_PROBABILITY} | "
+        f"AUTO_TALK={AUTO_TALK_MIN_MINUTES}-{AUTO_TALK_MAX_MINUTES}min | "
+        f"TALK_INTERVAL={TALK_MIN_SECONDS}-{TALK_MAX_SECONDS}s"
+    )
     try:
         synced = await tree.sync()
         print(f"Logged in as {bot.user} | Synced {len(synced)} slash commands")
@@ -369,9 +605,13 @@ async def on_ready():
     if BACKFILL_TASK is None or BACKFILL_TASK.done():
         BACKFILL_TASK = asyncio.create_task(backfill_all_logs())
 
+    if AUTO_TALK_TASK is None or AUTO_TALK_TASK.done():
+        AUTO_TALK_TASK = asyncio.create_task(auto_talk_loop())
+
 
 @bot.event
 async def on_message(message: discord.Message):
+    global LAST_ACTIVE_CHANNEL_ID, LAST_MESSAGE_TIME
     if message.author.bot or message.webhook_id is not None:
         return
 
@@ -380,6 +620,15 @@ async def on_message(message: discord.Message):
         return
 
     channel_id = message.channel.id
+    LAST_ACTIVE_CHANNEL_ID = channel_id
+    LAST_MESSAGE_TIME = asyncio.get_running_loop().time()
+
+    # テキストでもトーク終了できるようにする
+    if content in ("トーク終了", "トークストップ", "終了"):
+        if stop_talk_mode(channel_id):
+            await message.channel.send("🛑 トーク終了や。また呼んでな。")
+            return
+
     author_line = f"{message.author.display_name}: {content[:300]}"
     ALL_LOGS[channel_id].append(author_line)
 
@@ -393,7 +642,6 @@ async def on_message(message: discord.Message):
 
     async with lock:
         try:
-            # 1. デフォのなんJ民（Bot本体）が毎回すぐ返信
             ctx = build_channel_context(channel_id)
             nanj_reply = await run_with_typing(
                 message.channel,
@@ -408,12 +656,11 @@ async def on_message(message: discord.Message):
             await message.channel.send(nanj_reply)
             ALL_LOGS[channel_id].append(f"なんJ民: {nanj_reply[:300]}")
 
-            # 2. 「原住民」と呼ばれたとき、またはランダム確率で原住民も出てくる
             if spawn_genjumin and WEBHOOK_URL:
                 await asyncio.sleep(random.uniform(0.6, 1.4))
                 ctx_with_nanj = build_channel_context(channel_id)
                 genjumin_reply = await generate_text(
-                    f"ユーザーの発言「{content}」と、直前のなんJ民の返信「{nanj_reply}」に対して、横から1〜2行で軽く乗っかかツッコミを入れて。",
+                    f"ユーザーの発言「{content}」と、直前のなんJ民の返信「{nanj_reply}」に対して、横から1〜2行で軽く乗っかるかツッコミを入れて。",
                     context_logs=ctx_with_nanj,
                     speaker=GENJUMIN_NAME,
                     style="ひと言ツッコミや相槌が得意な別のなんJ民",
