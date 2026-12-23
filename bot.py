@@ -14,6 +14,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 
 JST = ZoneInfo("Asia/Tokyo")
+DISPLAY_NAME = "原住民"
 
 MAX_MESSAGES_PER_CHANNEL = int(os.environ.get("MAX_HISTORY_PER_CHANNEL", "2000"))
 MAX_PROMPT_LOG_CHARS = int(os.environ.get("MAX_PROMPT_LOG_CHARS", "12000"))
@@ -27,6 +28,7 @@ tree = app_commands.CommandTree(bot)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 ALARM_TASKS: dict[int, asyncio.Task] = {}
+CHANNEL_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 ALL_LOGS: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=MAX_MESSAGES_PER_CHANNEL))
 HISTORY_READY = False
 BACKFILL_TASK: asyncio.Task | None = None
@@ -96,7 +98,7 @@ async def backfill_all_logs():
                     text = (msg.content or "").strip()
                     if not text:
                         continue
-                    author = "Bot" if msg.author.bot else msg.author.display_name
+                    author = DISPLAY_NAME if msg.author.bot else msg.author.display_name
                     lines.append(f"{author}: {text[:300]}")
                 lines.reverse()
                 if lines:
@@ -117,7 +119,8 @@ async def backfill_all_logs():
 
 async def generate_nanj_text(prompt: str, context_logs: str = "") -> str:
     system_instruction = (
-        "あなたはなんJ民風のAIです。短めでテンポよく、煽りすぎず自然体で返答してください。"
+        f"あなたは「{DISPLAY_NAME}」というなんJ民風のAIです。"
+        "短めでテンポよく、煽りすぎず自然体で返答してください。"
         "渡された過去ログの文脈やノリを踏まえつつ、不自然に過去を捏造しないでください。"
     )
     parts = [system_instruction]
@@ -134,22 +137,25 @@ async def generate_nanj_text(prompt: str, context_logs: str = "") -> str:
     return text[:1900] if text else "なんや、うまく言葉が出てこんわ"
 
 
-async def send_via_webhook(content: str, username: str | None = None) -> bool:
+async def send_via_webhook(content: str) -> bool:
     if not WEBHOOK_URL:
         return False
-    payload = {"content": content}
-    if username:
-        payload["username"] = username
+    payload = {
+        "content": content,
+        "username": DISPLAY_NAME,
+    }
     async with aiohttp.ClientSession() as session:
         async with session.post(WEBHOOK_URL, json=payload) as resp:
-            return 200 <= resp.status < 300
+            if 200 <= resp.status < 300:
+                return True
+            body = await resp.text()
+            print(f"WEBHOOK ERROR ({resp.status}): {body[:200]}")
+            return False
 
 
 async def send_channel_or_webhook(channel: discord.abc.Messageable, content: str):
     if WEBHOOK_URL:
-        sent = await send_via_webhook(
-            content, username=bot.user.display_name if bot.user else None
-        )
+        sent = await send_via_webhook(content)
         if sent:
             return
     await channel.send(content)
@@ -266,7 +272,7 @@ async def recap_command(
                 text = (msg.content or "").strip()
                 if not text:
                     continue
-                author = "Bot" if msg.author.bot else msg.author.display_name
+                author = DISPLAY_NAME if msg.author.bot else msg.author.display_name
                 lines.append(f"{author}: {text[:200]}")
             lines.reverse()
 
@@ -333,20 +339,26 @@ async def on_message(message: discord.Message):
     if not content:
         return
 
+    channel_id = message.channel.id
     author_line = f"{message.author.display_name}: {content[:300]}"
-    ALL_LOGS[message.channel.id].append(author_line)
+    ALL_LOGS[channel_id].append(author_line)
 
-    try:
-        ctx = build_channel_context(message.channel.id)
-        reply = await run_with_typing(
-            message.channel,
-            generate_nanj_text(f"ユーザーの発言: {content}", context_logs=ctx),
-        )
-        ALL_LOGS[message.channel.id].append(f"Bot: {reply[:300]}")
-        save_cache()
-        await send_channel_or_webhook(message.channel, reply)
-    except Exception as e:
-        print(f"REPLY ERROR: {e}")
+    lock = CHANNEL_LOCKS[channel_id]
+    if lock.locked():
+        return
+
+    async with lock:
+        try:
+            ctx = build_channel_context(channel_id)
+            reply = await run_with_typing(
+                message.channel,
+                generate_nanj_text(f"ユーザーの発言: {content}", context_logs=ctx),
+            )
+            ALL_LOGS[channel_id].append(f"{DISPLAY_NAME}: {reply[:300]}")
+            save_cache()
+            await send_channel_or_webhook(message.channel, reply)
+        except Exception as e:
+            print(f"REPLY ERROR: {e}")
 
 
 async def main():
