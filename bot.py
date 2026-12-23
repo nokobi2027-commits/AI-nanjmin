@@ -30,12 +30,13 @@ FALLBACK_MODELS = [
 JST = timezone(timedelta(hours=9))
 CACHE_PATH = Path("history_cache.json")
 SCHEDULE_LOG_PATH = Path("schedule_log.json")
+MEAL_LOG_PATH = Path("meal_log.json")
 
 MAX_CACHE_PER_CHANNEL = 120
 PROMPT_HISTORY_LIMIT = 18
+MAX_TARGET_KCAL = 1000
 
 # 曜日別スケジュール（weekday: 0=月, 1=火, 2=水, 3=木, 4=金, 5=土, 6=日）
-# tasks の1要素ごとに1メッセージ送信し、それぞれに ✅ ❌ が付く
 DAILY_SCHEDULE = [
     {
         "id": "wake_0500",
@@ -47,7 +48,7 @@ DAILY_SCHEDULE = [
             {"id": "0500_toilet", "label": "トイレ"},
             {"id": "0500_wash", "label": "洗顔"},
             {"id": "0500_moist", "label": "保湿"},
-            {"id": "0500_water", "label": "水1杯飲む"},
+            {"id": "0500_water", "label": "水1杯飲む（起床後・200ml）"},
         ],
     },
     {
@@ -260,9 +261,13 @@ LAST_SPEAKER: dict[int, str] = {}
 HISTORY_CACHE: dict[str, list[dict]] = {}
 SCHEDULE_DATA: dict = {
     "channel_id": int(SCHEDULE_CHANNEL_ID_ENV) if SCHEDULE_CHANNEL_ID_ENV.isdigit() else None,
-    "pending_messages": {},  # {str(message_id): {"task_id": str, "label": str, "date": str}}
-    "records": [],           # [{"date": "YYYY-MM-DD", "task_id": str, "label": str, "status": "done"|"skip", "ts": str}]
+    "pending_messages": {},
+    "records": [],
     "last_fired": {},
+}
+MEAL_DATA: dict = {
+    "target_kcal": MAX_TARGET_KCAL,
+    "records": [],
 }
 ALARMS: list[dict] = []
 AUTO_TALK_ENABLED = True
@@ -306,6 +311,20 @@ def load_schedule_data() -> None:
 
 def save_schedule_data() -> None:
     save_json(SCHEDULE_LOG_PATH, SCHEDULE_DATA)
+
+
+def load_meal_data() -> None:
+    loaded = load_json(MEAL_LOG_PATH, {})
+    if isinstance(loaded, dict):
+        tk = loaded.get("target_kcal")
+        if isinstance(tk, int) and 0 < tk <= MAX_TARGET_KCAL:
+            MEAL_DATA["target_kcal"] = tk
+        if isinstance(loaded.get("records"), list):
+            MEAL_DATA["records"] = loaded["records"]
+
+
+def save_meal_data() -> None:
+    save_json(MEAL_LOG_PATH, MEAL_DATA)
 
 
 def append_history(channel_id: int, author: str, content: str, is_bot: bool) -> None:
@@ -518,7 +537,7 @@ async def send_daily_schedule_task(channel: discord.abc.Messageable, item: dict,
             "label": task["label"],
             "date": date_str,
         }
-        await asyncio.sleep(0.35)  # レート制限対策で少し間隔をあける
+        await asyncio.sleep(0.35)
 
     SCHEDULE_DATA["last_fired"][f"{item['id']}:{date_str}"] = date_str
     save_schedule_data()
@@ -583,6 +602,7 @@ async def schedule_and_alarm_loop() -> None:
 async def on_ready() -> None:
     HISTORY_CACHE.update(load_json(CACHE_PATH, {}))
     load_schedule_data()
+    load_meal_data()
     try:
         await tree.sync()
     except Exception as e:
@@ -630,9 +650,9 @@ async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
     ch = client.get_channel(payload.channel_id)
     if isinstance(ch, (discord.TextChannel, discord.Thread)):
         if status == "done":
-            await ch.send(f"✅ 「{meta['label']}」クリア記録したで！（`/今日` で今日の進捗見れるぞ）")
+            await ch.send(f"✅ 「{meta['label']}」クリア記録したで！")
         else:
-            await ch.send(f"❌ 「{meta['label']}」スキップ記録したで。しゃーない次いこ")
+            await ch.send(f"❌ 「{meta['label']}」スキップ記録したで。")
 
 
 @client.event
@@ -651,97 +671,82 @@ async def on_message(message: discord.Message) -> None:
 
 
 # =========================================================
-# スラッシュコマンド
+# スラッシュコマンド（/食事 と /カロリー のみ）
 # =========================================================
-@tree.command(name="スケジュール設定", description="スケジュール通知を送るチャンネルをここに設定する")
-async def cmd_set_schedule(interaction: discord.Interaction) -> None:
-    SCHEDULE_DATA["channel_id"] = interaction.channel_id
-    save_schedule_data()
-    await interaction.response.send_message(
-        "このチャンネルをスケジュール通知先に設定したで！", ephemeral=True
+@tree.command(name="食事", description="食べたものとカロリーを記録する（空欄ならAI推定）")
+@app_commands.describe(食べたもの="例: 卵かけご飯", カロリー="分かれば数字で入力（空欄OK）")
+async def cmd_meal(interaction: discord.Interaction, 食べたもの: str, カロリー: int | None = None) -> None:
+    await interaction.response.defer()
+    today = datetime.now(JST).strftime("%Y-%m-%d")
+    estimated = False
+
+    if カロリー is None:
+        estimated = True
+        est_prompt = (
+            f"次の食べ物の一般的なおおよそのカロリー（kcal）を半角数字の整数1つだけで答えろ。"
+            f"単位や説明は一切書くな。\n食べ物: {食べたもの}"
+        )
+        try:
+            raw = await generate_with_retry(
+                est_prompt,
+                system_instruction="あなたは栄養計算機です。数値のみ返してください。",
+            )
+            digits = "".join(ch for ch in raw if ch.isdigit())
+            kcal = int(digits) if digits else 0
+        except Exception as e:
+            print(f"KCAL EST ERROR: {e}")
+            kcal = 0
+    else:
+        kcal = max(0, カロリー)
+
+    MEAL_DATA["records"].append({
+        "date": today,
+        "item": 食べたもの,
+        "kcal": kcal,
+        "ts": datetime.now(JST).isoformat(),
+    })
+    save_meal_data()
+
+    target = min(MEAL_DATA.get("target_kcal", MAX_TARGET_KCAL), MAX_TARGET_KCAL)
+    today_total = sum(r["kcal"] for r in MEAL_DATA["records"] if r["date"] == today)
+    remain = target - today_total
+    est_note = "（AI推定）" if estimated else ""
+
+    if remain >= 0:
+        status = f"あと **{remain} kcal**"
+    else:
+        status = f"**{abs(remain)} kcal オーバー**やぞw"
+
+    await interaction.followup.send(
+        f"🍚 **{食べたもの}** : `{kcal} kcal` {est_note}\n"
+        f"今日合計: **`{today_total} kcal`** ／ 目標 `{target} kcal`（{status}）"
     )
 
 
-@tree.command(name="今日", description="今日のタスク達成状況（✅/❌）を一覧で見る")
-async def cmd_today(interaction: discord.Interaction) -> None:
+@tree.command(name="カロリー", description="今日の食事一覧と合計カロリーを見る")
+async def cmd_calorie(interaction: discord.Interaction) -> None:
     today = datetime.now(JST).strftime("%Y-%m-%d")
-    todays = [r for r in SCHEDULE_DATA.get("records", []) if r["date"] == today]
+    todays = [r for r in MEAL_DATA.get("records", []) if r["date"] == today]
+    target = min(MEAL_DATA.get("target_kcal", MAX_TARGET_KCAL), MAX_TARGET_KCAL)
+
     if not todays:
-        await interaction.response.send_message(f"今日（{today}）はまだ ✅/❌ の記録がないで。", ephemeral=True)
+        await interaction.response.send_message(
+            f"今日（{today}）はまだ食事記録がないで（目標: `{target} kcal`）。",
+            ephemeral=True,
+        )
         return
 
-    done_cnt = sum(1 for r in todays if r["status"] == "done")
-    skip_cnt = sum(1 for r in todays if r["status"] == "skip")
-    lines = [
-        f"{'✅' if r['status'] == 'done' else '❌'} {r.get('label', r['task_id'])}"
-        for r in todays
-    ]
-    body = f"**{today} の記録**（✅ {done_cnt} / ❌ {skip_cnt}）\n" + "\n".join(lines)
+    total = sum(r["kcal"] for r in todays)
+    remain = target - total
+    lines = [f"・{r['item']}：`{r['kcal']} kcal`" for r in todays]
+    status = f"残り **{remain} kcal**" if remain >= 0 else f"**{abs(remain)} kcal オーバー**"
+
+    body = (
+        f"**{today} の食事**\n"
+        + "\n".join(lines)
+        + f"\n\n合計: **`{total} kcal`** ／ 目標 `{target} kcal`（{status}）"
+    )
     await interaction.response.send_message(body, ephemeral=True)
-
-
-@tree.command(name="記録", description="直近のタスク達成記録（✅/❌）を一覧で見る")
-async def cmd_records(interaction: discord.Interaction) -> None:
-    records = SCHEDULE_DATA.get("records", [])[-30:]
-    if not records:
-        await interaction.response.send_message("まだ記録がないで。", ephemeral=True)
-        return
-
-    done_cnt = sum(1 for r in records if r["status"] == "done")
-    skip_cnt = sum(1 for r in records if r["status"] == "skip")
-    lines = [
-        f"{r['date']} : {'✅' if r['status'] == 'done' else '❌'} {r.get('label', r['task_id'])}"
-        for r in reversed(records)
-    ]
-    body = f"**直近記録（最新30件）**（✅ {done_cnt} / ❌ {skip_cnt}）\n" + "\n".join(lines)
-    await interaction.response.send_message(body[:1900], ephemeral=True)
-
-
-@tree.command(name="テスト起床", description="今すぐ5時起床の個別タスク＋✅/❌をテスト送信する")
-async def cmd_test_wake(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True)
-    date_str = datetime.now(JST).strftime("%Y-%m-%d")
-    await send_daily_schedule_task(interaction.channel, DAILY_SCHEDULE[0], date_str)
-    await interaction.followup.send("テスト送信したで！✅か❌押したら `/今日` で確認できるぞ", ephemeral=True)
-
-
-@tree.command(name="トーク", description="なんJスレのトークを1レス進める")
-@app_commands.describe(お題="振りたいネタ（任意）")
-async def cmd_talk(interaction: discord.Interaction, お題: str = "") -> None:
-    await interaction.response.defer(thinking=True)
-    extra = f"お題「{お題}」でスレを進めろ。" if お題 else "今の流れで1レス進めろ。"
-    await run_channel_turn(interaction.channel, extra_instruction=extra)
-    await interaction.followup.send("投下したで", ephemeral=True)
-
-
-@tree.command(name="振り返り", description="直近ログをなんJ風に振り返る")
-async def cmd_recap(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(thinking=True)
-    await run_channel_turn(interaction.channel, extra_instruction="直近ログを3〜5行で皮肉まじりに総括しろ。")
-    await interaction.followup.send("振り返り完了", ephemeral=True)
-
-
-@tree.command(name="息抜き", description="息抜きネタを1つ出す")
-async def cmd_break(interaction: discord.Interaction) -> None:
-    await interaction.response.defer(thinking=True)
-    await run_channel_turn(interaction.channel, extra_instruction="作業の息抜きになるくだらない雑談・ミニネタを1つ出せ。")
-    await interaction.followup.send("息抜き投下", ephemeral=True)
-
-
-@tree.command(name="アラーム", description="JSTで指定時刻アラームを設定する")
-@app_commands.describe(時="0-23", 分="0-59", ラベル="通知内容")
-async def cmd_alarm(interaction: discord.Interaction, 時: int, 分: int, ラベル: str = "時間やぞ") -> None:
-    if not (0 <= 時 <= 23 and 0 <= 分 <= 59):
-        await interaction.response.send_message("時刻が不正や（0-23時, 0-59分）", ephemeral=True)
-        return
-    ALARMS.append({
-        "channel_id": interaction.channel_id,
-        "hour": 時,
-        "minute": 分,
-        "label": ラベル,
-        "last_fired": "",
-    })
-    await interaction.response.send_message(f"{時:02d}:{分:02d} JST に「{ラベル}」をセットしたで", ephemeral=True)
 
 
 if __name__ == "__main__":
