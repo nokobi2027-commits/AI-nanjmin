@@ -15,42 +15,16 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 
 JST = ZoneInfo("Asia/Tokyo")
-GENJUMIN_AVATAR_URL = (
-    "https://cdn.discordapp.com/attachments/1585051701390348393/1585084665511813210/images.png"
-    "?ex=6b2c60a1&is=6b2b0f21&hm=fba4da5e2fe9928d6fdb3fbbd8f5407c13569eb76564857ac053fd89ad62b6b8&"
-)
 
-DEFAULT_MEMBERS = [
-    {"name": "原住民", "style": "短めでテンポよく、自然体"},
-    {"name": "原住民（野次馬）", "style": "ひと言ツッコミ多め"},
-    {"name": "原住民（夜更かし）", "style": "だるそうに気だるい"},
-    {"name": "原住民（物知り枠）", "style": "豆知識を雑に挟む"},
-    {"name": "原住民（煽り耐性ゼロ）", "style": "すぐ慌てる・リアクション大きめ"},
-]
+# 原住民の名前（固定）
+GENJUMIN_NAME = "原住民"
+# 呼び出し語
+GENJUMIN_CALL_KEYWORD = "原住民"
+# 通常の会話で、なんJ民と一緒に原住民も出てくる確率（0.0〜1.0、既定30%）
+GENJUMIN_PROBABILITY = float(os.environ.get("GENJUMIN_PROBABILITY", "0.30"))
 
-
-def load_members() -> list[dict[str, str]]:
-    raw = os.environ.get("MEMBERS_JSON", "").strip()
-    if raw:
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, list) and parsed:
-                cleaned = []
-                for item in parsed:
-                    if isinstance(item, dict) and item.get("name"):
-                        cleaned.append({
-                            "name": str(item["name"]).strip()[:80],
-                            "style": str(item.get("style", "短めでテンポよく、自然体")).strip()[:120],
-                        })
-                if cleaned:
-                    return cleaned
-        except Exception as e:
-            print(f"MEMBERS_JSON ERROR: {e}")
-    return DEFAULT_MEMBERS
-
-
-MEMBERS = load_members()
-LAST_MEMBER_INDEX: dict[int, int] = {}
+# WebhookアイコンURL（Webhook設定側のアイコンを使う場合は空でもOK）
+GENJUMIN_AVATAR_URL = os.environ.get("GENJUMIN_AVATAR_URL", "").strip()
 
 MAX_MESSAGES_PER_CHANNEL = int(os.environ.get("MAX_HISTORY_PER_CHANNEL", "2000"))
 MAX_PROMPT_LOG_CHARS = int(os.environ.get("MAX_PROMPT_LOG_CHARS", "12000"))
@@ -72,16 +46,6 @@ BACKFILL_TASK: asyncio.Task | None = None
 
 def wants_long_reply(text: str) -> bool:
     return ("長文" in text) or ("具体的に" in text)
-
-
-def pick_member(channel_id: int) -> dict[str, str]:
-    if len(MEMBERS) == 1:
-        return MEMBERS[0]
-    prev = LAST_MEMBER_INDEX.get(channel_id, -1)
-    candidates = [i for i in range(len(MEMBERS)) if i != prev]
-    idx = random.choice(candidates)
-    LAST_MEMBER_INDEX[channel_id] = idx
-    return MEMBERS[idx]
 
 
 def save_cache():
@@ -148,7 +112,12 @@ async def backfill_all_logs():
                     text = (msg.content or "").strip()
                     if not text:
                         continue
-                    author = MEMBERS[0]["name"] if msg.author.bot else msg.author.display_name
+                    if msg.webhook_id is not None:
+                        author = msg.author.display_name or GENJUMIN_NAME
+                    elif msg.author.bot:
+                        author = "なんJ民"
+                    else:
+                        author = msg.author.display_name
                     lines.append(f"{author}: {text[:300]}")
                 lines.reverse()
                 if lines:
@@ -167,21 +136,21 @@ async def backfill_all_logs():
     print(f"Backfill complete: {total_channels} channels, {total_msgs} messages")
 
 
-async def generate_nanj_text(
+async def generate_text(
     prompt: str,
     context_logs: str = "",
-    member: dict[str, str] | None = None,
+    speaker: str = "なんJ民",
+    style: str = "短めでテンポよく、自然体",
     force_long: bool = False,
 ) -> str:
-    m = member or MEMBERS[0]
     length_rule = (
         "今回は「長文」または「具体的に」と求められているので、詳しく丁寧に説明して。"
         if force_long
         else "基本は1〜2行の超短文で返せ。前置きや説教は省き、テンポ重視で。"
     )
     system_instruction = (
-        f"あなたは「{m['name']}」というなんJ民風のAIです。"
-        f"口調・キャラの方向性: {m['style']}。"
+        f"あなたは「{speaker}」というなんJ風のAIです。"
+        f"口調・キャラの方向性: {style}。"
         f"{length_rule}"
         "渡された過去ログの文脈やノリを踏まえつつ、不自然に過去を捏造しないでください。"
     )
@@ -199,14 +168,16 @@ async def generate_nanj_text(
     return text[:1900] if text else "なんや、うまく言葉が出てこんわ"
 
 
-async def send_via_webhook(content: str, username: str, include_avatar: bool = True) -> bool:
+async def send_genjumin_webhook(content: str) -> bool:
     if not WEBHOOK_URL:
+        print("WEBHOOK SKIP: WEBHOOK_URL is empty")
         return False
+
     payload: dict[str, str] = {
         "content": content,
-        "username": username,
+        "username": GENJUMIN_NAME,
     }
-    if include_avatar and GENJUMIN_AVATAR_URL:
+    if GENJUMIN_AVATAR_URL:
         payload["avatar_url"] = GENJUMIN_AVATAR_URL
 
     async with aiohttp.ClientSession() as session:
@@ -217,8 +188,8 @@ async def send_via_webhook(content: str, username: str, include_avatar: bool = T
             print(f"WEBHOOK ERROR ({resp.status}): {body[:200]}")
 
     # avatar_url が弾かれた場合だけアイコンなしで再試行
-    if include_avatar:
-        fallback_payload = {"content": content, "username": username}
+    if GENJUMIN_AVATAR_URL:
+        fallback_payload = {"content": content, "username": GENJUMIN_NAME}
         async with aiohttp.ClientSession() as session:
             async with session.post(WEBHOOK_URL, json=fallback_payload) as resp:
                 if 200 <= resp.status < 300:
@@ -226,19 +197,6 @@ async def send_via_webhook(content: str, username: str, include_avatar: bool = T
                 body = await resp.text()
                 print(f"WEBHOOK FALLBACK ERROR ({resp.status}): {body[:200]}")
     return False
-
-
-async def send_channel_or_webhook(
-    channel: discord.abc.Messageable,
-    content: str,
-    username: str | None = None,
-):
-    name = username or MEMBERS[0]["name"]
-    if WEBHOOK_URL:
-        sent = await send_via_webhook(content, username=name, include_avatar=True)
-        if sent:
-            return
-    await channel.send(content)
 
 
 async def run_with_typing(channel: discord.abc.Messageable, coro):
@@ -312,11 +270,7 @@ async def alarm_command(
             delay = (target - datetime.now(JST)).total_seconds()
             if delay > 0:
                 await asyncio.sleep(delay)
-            await send_channel_or_webhook(
-                channel,
-                f"⏰ アラームや！ **{target.strftime('%H:%M')}** — {メモ}",
-                username=MEMBERS[0]["name"],
-            )
+            await channel.send(f"⏰ アラームや！ **{target.strftime('%H:%M')}** — {メモ}")
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -354,7 +308,7 @@ async def recap_command(
                 text = (msg.content or "").strip()
                 if not text:
                     continue
-                author = MEMBERS[0]["name"] if msg.author.bot else msg.author.display_name
+                author = "なんJ民" if msg.author.bot else msg.author.display_name
                 lines.append(f"{author}: {text[:200]}")
             lines.reverse()
 
@@ -365,9 +319,9 @@ async def recap_command(
         log_text = "\n".join(lines)
         summary = await run_with_typing(
             channel,
-            generate_nanj_text(
+            generate_text(
                 f"以下のチャットログを3〜5行でサクッと振り返って。説教くさくせず、要点と軽いツッコミだけにして。\n\n{log_text}",
-                member=MEMBERS[0],
+                speaker="なんJ民",
                 force_long=True,
             ),
         )
@@ -386,10 +340,10 @@ async def break_command(interaction: discord.Interaction):
 
     try:
         ctx = build_channel_context(interaction.channel_id or 0)
-        coro = generate_nanj_text(
+        coro = generate_text(
             "作業や勉強の合間の息抜きを1つだけ提案して。伸び・水分補給・小ネタ・軽いお題のどれかを短く1〜2行で。",
             context_logs=ctx,
-            member=MEMBERS[0],
+            speaker="なんJ民",
         )
         if channel is not None:
             idea = await run_with_typing(channel, coro)
@@ -404,7 +358,7 @@ async def break_command(interaction: discord.Interaction):
 @bot.event
 async def on_ready():
     global BACKFILL_TASK
-    print(f"WEBHOOK_URL set: {bool(WEBHOOK_URL)}")
+    print(f"WEBHOOK_URL set: {bool(WEBHOOK_URL)} | GENJUMIN_PROBABILITY={GENJUMIN_PROBABILITY}")
     try:
         synced = await tree.sync()
         print(f"Logged in as {bot.user} | Synced {len(synced)} slash commands")
@@ -433,22 +387,43 @@ async def on_message(message: discord.Message):
     if lock.locked():
         return
 
+    is_long = wants_long_reply(content)
+    called_genjumin = GENJUMIN_CALL_KEYWORD in content
+    spawn_genjumin = called_genjumin or (random.random() < GENJUMIN_PROBABILITY)
+
     async with lock:
         try:
-            member = pick_member(channel_id)
+            # 1. デフォのなんJ民（Bot本体）が毎回すぐ返信
             ctx = build_channel_context(channel_id)
-            reply = await run_with_typing(
+            nanj_reply = await run_with_typing(
                 message.channel,
-                generate_nanj_text(
+                generate_text(
                     f"ユーザーの発言: {content}",
                     context_logs=ctx,
-                    member=member,
-                    force_long=wants_long_reply(content),
+                    speaker="なんJ民",
+                    style="短めでテンポよく、自然体",
+                    force_long=is_long,
                 ),
             )
-            ALL_LOGS[channel_id].append(f"{member['name']}: {reply[:300]}")
+            await message.channel.send(nanj_reply)
+            ALL_LOGS[channel_id].append(f"なんJ民: {nanj_reply[:300]}")
+
+            # 2. 「原住民」と呼ばれたとき、またはランダム確率で原住民も出てくる
+            if spawn_genjumin and WEBHOOK_URL:
+                await asyncio.sleep(random.uniform(0.6, 1.4))
+                ctx_with_nanj = build_channel_context(channel_id)
+                genjumin_reply = await generate_text(
+                    f"ユーザーの発言「{content}」と、直前のなんJ民の返信「{nanj_reply}」に対して、横から1〜2行で軽く乗っかかツッコミを入れて。",
+                    context_logs=ctx_with_nanj,
+                    speaker=GENJUMIN_NAME,
+                    style="ひと言ツッコミや相槌が得意な別のなんJ民",
+                    force_long=is_long,
+                )
+                sent = await send_genjumin_webhook(genjumin_reply)
+                if sent:
+                    ALL_LOGS[channel_id].append(f"{GENJUMIN_NAME}: {genjumin_reply[:300]}")
+
             save_cache()
-            await send_channel_or_webhook(message.channel, reply, username=member["name"])
         except Exception as e:
             print(f"REPLY ERROR: {e}")
 
