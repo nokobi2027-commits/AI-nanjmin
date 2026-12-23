@@ -15,8 +15,11 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 
 JST = ZoneInfo("Asia/Tokyo")
+GENJUMIN_AVATAR_URL = (
+    "https://cdn.discordapp.com/attachments/1585051701390348393/1585084665511813210/images.png"
+    "?ex=6b2c60a1&is=6b2b0f21&hm=fba4da5e2fe9928d6fdb3fbbd8f5407c13569eb76564857ac053fd89ad62b6b8&"
+)
 
-# 増やしたいメンバー一覧（環境変数 MEMBERS_JSON で上書き可能）
 DEFAULT_MEMBERS = [
     {"name": "原住民", "style": "短めでテンポよく、自然体"},
     {"name": "原住民（野次馬）", "style": "ひと言ツッコミ多め"},
@@ -65,6 +68,10 @@ CHANNEL_LOCKS: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 ALL_LOGS: dict[int, deque[str]] = defaultdict(lambda: deque(maxlen=MAX_MESSAGES_PER_CHANNEL))
 HISTORY_READY = False
 BACKFILL_TASK: asyncio.Task | None = None
+
+
+def wants_long_reply(text: str) -> bool:
+    return ("長文" in text) or ("具体的に" in text)
 
 
 def pick_member(channel_id: int) -> dict[str, str]:
@@ -164,12 +171,18 @@ async def generate_nanj_text(
     prompt: str,
     context_logs: str = "",
     member: dict[str, str] | None = None,
+    force_long: bool = False,
 ) -> str:
     m = member or MEMBERS[0]
+    length_rule = (
+        "今回は「長文」または「具体的に」と求められているので、詳しく丁寧に説明して。"
+        if force_long
+        else "基本は1〜2行の超短文で返せ。前置きや説教は省き、テンポ重視で。"
+    )
     system_instruction = (
         f"あなたは「{m['name']}」というなんJ民風のAIです。"
         f"口調・キャラの方向性: {m['style']}。"
-        "短めでテンポよく、煽りすぎず自然体で返答してください。"
+        f"{length_rule}"
         "渡された過去ログの文脈やノリを踏まえつつ、不自然に過去を捏造しないでください。"
     )
     parts = [system_instruction]
@@ -186,20 +199,33 @@ async def generate_nanj_text(
     return text[:1900] if text else "なんや、うまく言葉が出てこんわ"
 
 
-async def send_via_webhook(content: str, username: str) -> bool:
+async def send_via_webhook(content: str, username: str, include_avatar: bool = True) -> bool:
     if not WEBHOOK_URL:
         return False
-    payload = {
+    payload: dict[str, str] = {
         "content": content,
         "username": username,
     }
+    if include_avatar and GENJUMIN_AVATAR_URL:
+        payload["avatar_url"] = GENJUMIN_AVATAR_URL
+
     async with aiohttp.ClientSession() as session:
         async with session.post(WEBHOOK_URL, json=payload) as resp:
             if 200 <= resp.status < 300:
                 return True
             body = await resp.text()
             print(f"WEBHOOK ERROR ({resp.status}): {body[:200]}")
-            return False
+
+    # avatar_url が弾かれた場合だけアイコンなしで再試行
+    if include_avatar:
+        fallback_payload = {"content": content, "username": username}
+        async with aiohttp.ClientSession() as session:
+            async with session.post(WEBHOOK_URL, json=fallback_payload) as resp:
+                if 200 <= resp.status < 300:
+                    return True
+                body = await resp.text()
+                print(f"WEBHOOK FALLBACK ERROR ({resp.status}): {body[:200]}")
+    return False
 
 
 async def send_channel_or_webhook(
@@ -209,7 +235,7 @@ async def send_channel_or_webhook(
 ):
     name = username or MEMBERS[0]["name"]
     if WEBHOOK_URL:
-        sent = await send_via_webhook(content, username=name)
+        sent = await send_via_webhook(content, username=name, include_avatar=True)
         if sent:
             return
     await channel.send(content)
@@ -342,6 +368,7 @@ async def recap_command(
             generate_nanj_text(
                 f"以下のチャットログを3〜5行でサクッと振り返って。説教くさくせず、要点と軽いツッコミだけにして。\n\n{log_text}",
                 member=MEMBERS[0],
+                force_long=True,
             ),
         )
         await interaction.followup.send(f"📝 **直近{len(lines)}件の振り返り**\n{summary}")
@@ -360,7 +387,7 @@ async def break_command(interaction: discord.Interaction):
     try:
         ctx = build_channel_context(interaction.channel_id or 0)
         coro = generate_nanj_text(
-            "作業や勉強の合間の息抜きを1つだけ提案して。伸び・水分補給・小ネタ・軽いお題のどれかを短く2〜3行で。",
+            "作業や勉強の合間の息抜きを1つだけ提案して。伸び・水分補給・小ネタ・軽いお題のどれかを短く1〜2行で。",
             context_logs=ctx,
             member=MEMBERS[0],
         )
@@ -377,6 +404,7 @@ async def break_command(interaction: discord.Interaction):
 @bot.event
 async def on_ready():
     global BACKFILL_TASK
+    print(f"WEBHOOK_URL set: {bool(WEBHOOK_URL)}")
     try:
         synced = await tree.sync()
         print(f"Logged in as {bot.user} | Synced {len(synced)} slash commands")
@@ -415,6 +443,7 @@ async def on_message(message: discord.Message):
                     f"ユーザーの発言: {content}",
                     context_logs=ctx,
                     member=member,
+                    force_long=wants_long_reply(content),
                 ),
             )
             ALL_LOGS[channel_id].append(f"{member['name']}: {reply[:300]}")
