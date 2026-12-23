@@ -275,7 +275,7 @@ AUTO_TALK_INTERVAL_SEC = 420
 
 
 # =========================================================
-# JSON読み書き
+# JSON読み書き（破損・旧形式の自動修復付き）
 # =========================================================
 def load_json(path: Path, default):
     if not path.exists():
@@ -294,6 +294,43 @@ def save_json(path: Path, data) -> None:
         tmp.replace(path)
     except Exception as e:
         print(f"JSON SAVE ERROR ({path}): {e}")
+
+
+def load_history_cache() -> None:
+    loaded = load_json(CACHE_PATH, {})
+    HISTORY_CACHE.clear()
+    if not isinstance(loaded, dict):
+        save_json(CACHE_PATH, {})
+        return
+
+    repaired = False
+    for key, val in loaded.items():
+        if not isinstance(val, list):
+            repaired = True
+            continue
+        cleaned = []
+        for item in val:
+            if isinstance(item, dict) and "content" in item:
+                cleaned.append({
+                    "ts": str(item.get("ts", "")),
+                    "author": str(item.get("author", "unknown")),
+                    "content": str(item.get("content", ""))[:600],
+                    "is_bot": bool(item.get("is_bot", False)),
+                })
+            elif isinstance(item, str):
+                cleaned.append({
+                    "ts": "",
+                    "author": "log",
+                    "content": item[:600],
+                    "is_bot": False,
+                })
+                repaired = True
+            else:
+                repaired = True
+        HISTORY_CACHE[str(key)] = cleaned[-MAX_CACHE_PER_CHANNEL:]
+
+    if repaired:
+        save_json(CACHE_PATH, HISTORY_CACHE)
 
 
 def load_schedule_data() -> None:
@@ -329,7 +366,10 @@ def save_meal_data() -> None:
 
 def append_history(channel_id: int, author: str, content: str, is_bot: bool) -> None:
     key = str(channel_id)
-    dq = deque(HISTORY_CACHE.get(key, []), maxlen=MAX_CACHE_PER_CHANNEL)
+    existing = HISTORY_CACHE.get(key, [])
+    if not isinstance(existing, list):
+        existing = []
+    dq = deque(existing, maxlen=MAX_CACHE_PER_CHANNEL)
     dq.append({
         "ts": datetime.now(JST).isoformat(),
         "author": author,
@@ -432,8 +472,20 @@ def pick_next_role(channel_id: int) -> dict:
 
 
 def build_prompt(channel_id: int, role: dict, extra_instruction: str = "") -> str:
-    logs = HISTORY_CACHE.get(str(channel_id), [])[-PROMPT_HISTORY_LIMIT:]
-    formatted = "\n".join(f"{x['author']}: {x['content']}" for x in logs) or "（ログなし）"
+    raw_logs = HISTORY_CACHE.get(str(channel_id), [])
+    if not isinstance(raw_logs, list):
+        raw_logs = []
+
+    lines: list[str] = []
+    for x in raw_logs[-PROMPT_HISTORY_LIMIT:]:
+        if isinstance(x, dict):
+            author = str(x.get("author", "unknown"))
+            content = str(x.get("content", ""))
+            lines.append(f"{author}: {content}")
+        elif isinstance(x, str):
+            lines.append(x)
+
+    formatted = "\n".join(lines) or "（ログなし）"
     return (
         f"あなたの役割: {role['name']}（{role['tone']}）\n"
         f"直前発言者との被り回避: {LAST_SPEAKER.get(channel_id, 'なし')}\n"
@@ -553,6 +605,8 @@ async def auto_talk_loop() -> None:
         if not AUTO_TALK_ENABLED:
             continue
         for cid_str in list(HISTORY_CACHE.keys()):
+            if not cid_str.isdigit():
+                continue
             ch = client.get_channel(int(cid_str))
             if isinstance(ch, (discord.TextChannel, discord.Thread)):
                 await run_channel_turn(ch, extra_instruction="自発的に息抜き・雑談・煽りネタを1つ投下しろ。")
@@ -600,7 +654,7 @@ async def schedule_and_alarm_loop() -> None:
 # =========================================================
 @client.event
 async def on_ready() -> None:
-    HISTORY_CACHE.update(load_json(CACHE_PATH, {}))
+    load_history_cache()
     load_schedule_data()
     load_meal_data()
     try:
