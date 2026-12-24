@@ -435,7 +435,7 @@ async def generate_with_retry(prompt: str, system_instruction: str = SYSTEM_INST
 
 
 # =========================================================
-# 送信（Webhook優先 → 通常replyフォールバック）
+# 送信（原住民だけWebhook、なんJ民A/BはBot本体で発言）
 # =========================================================
 async def send_as_role(
     channel: discord.abc.Messageable,
@@ -444,7 +444,7 @@ async def send_as_role(
     reply_to: discord.Message | None = None,
 ) -> None:
     content = content[:1900]
-    if WEBHOOK_URL:
+    if role_name == "原住民" and WEBHOOK_URL:
         try:
             async with aiohttp.ClientSession() as session:
                 wh = discord.Webhook.from_url(WEBHOOK_URL, session=session)
