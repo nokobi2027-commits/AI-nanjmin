@@ -262,6 +262,7 @@ LAST_SPEAKER: dict[int, str] = {}
 HISTORY_CACHE: dict[str, list[dict]] = {}
 SCHEDULE_DATA: dict = {
     "channel_id": int(SCHEDULE_CHANNEL_ID_ENV) if SCHEDULE_CHANNEL_ID_ENV.isdigit() else None,
+    "sleep_mode": False,
     "pending_messages": {},
     "records": [],
     "last_fired": {},
@@ -274,6 +275,18 @@ ALARMS: list[dict] = []
 ACTIVE_TALK_CHANNELS: set[int] = set()
 AUTO_TALK_ENABLED = True
 AUTO_TALK_INTERVAL_SEC = 420
+
+
+# =========================================================
+# ヘルパー（静粛・スリープ判定）
+# =========================================================
+def is_schedule_channel(channel_id: int) -> bool:
+    scid = SCHEDULE_DATA.get("channel_id")
+    return scid is not None and int(channel_id) == int(scid)
+
+
+def is_sleeping() -> bool:
+    return bool(SCHEDULE_DATA.get("sleep_mode", False))
 
 
 # =========================================================
@@ -339,7 +352,9 @@ def load_schedule_data() -> None:
     loaded = load_json(SCHEDULE_LOG_PATH, {})
     if isinstance(loaded, dict):
         if loaded.get("channel_id"):
-            SCHEDULE_DATA["channel_id"] = loaded["channel_id"]
+            SCHEDULE_DATA["channel_id"] = int(loaded["channel_id"])
+        if isinstance(loaded.get("sleep_mode"), bool):
+            SCHEDULE_DATA["sleep_mode"] = loaded["sleep_mode"]
         if isinstance(loaded.get("pending_messages"), dict):
             SCHEDULE_DATA["pending_messages"] = loaded["pending_messages"]
         if isinstance(loaded.get("records"), list):
@@ -603,12 +618,12 @@ async def send_daily_schedule_task(channel: discord.abc.Messageable, item: dict,
 async def continuous_talk_loop() -> None:
     await client.wait_until_ready()
     while not client.is_closed():
-        if not ACTIVE_TALK_CHANNELS:
+        if is_sleeping() or not ACTIVE_TALK_CHANNELS:
             await asyncio.sleep(3.0)
             continue
 
         for cid in list(ACTIVE_TALK_CHANNELS):
-            if cid not in ACTIVE_TALK_CHANNELS:
+            if is_sleeping() or cid not in ACTIVE_TALK_CHANNELS or is_schedule_channel(cid):
                 continue
             ch = client.get_channel(cid)
             if isinstance(ch, (discord.TextChannel, discord.Thread)):
@@ -623,13 +638,13 @@ async def auto_talk_loop() -> None:
     await client.wait_until_ready()
     while not client.is_closed():
         await asyncio.sleep(AUTO_TALK_INTERVAL_SEC)
-        if not AUTO_TALK_ENABLED:
+        if not AUTO_TALK_ENABLED or is_sleeping():
             continue
         for cid_str in list(HISTORY_CACHE.keys()):
             if not cid_str.isdigit():
                 continue
             cid = int(cid_str)
-            if cid in ACTIVE_TALK_CHANNELS:
+            if cid in ACTIVE_TALK_CHANNELS or is_schedule_channel(cid):
                 continue
             ch = client.get_channel(cid)
             if isinstance(ch, (discord.TextChannel, discord.Thread)):
@@ -688,7 +703,7 @@ async def on_ready() -> None:
     client.loop.create_task(continuous_talk_loop())
     client.loop.create_task(auto_talk_loop())
     client.loop.create_task(schedule_and_alarm_loop())
-    print(f"LOGGED IN: {client.user}")
+    print(f"LOGGED IN: {client.user} (sleep_mode={is_sleeping()})")
 
 
 @client.event
@@ -739,7 +754,15 @@ async def on_message(message: discord.Message) -> None:
     if message.author.bot or not message.content:
         return
 
+    # スケジュール設定チャンネルでは会話しない
+    if is_schedule_channel(message.channel.id):
+        return
+
+    # スリープ中はログ保存だけして返信しない
     append_history(message.channel.id, message.author.display_name, message.content, is_bot=False)
+    if is_sleeping():
+        return
+
     asyncio.create_task(
         run_channel_turn(
             message.channel,
@@ -752,6 +775,32 @@ async def on_message(message: discord.Message) -> None:
 # =========================================================
 # スラッシュコマンド
 # =========================================================
+@tree.command(name="スリープ", description="Botの通常返信・自発トーク・連続トークを一括停止/再開する")
+@app_commands.describe(操作="オン（静かにする） または オフ（再開する）")
+@app_commands.choices(
+    操作=[
+        app_commands.Choice(name="オン", value="on"),
+        app_commands.Choice(name="オフ", value="off"),
+    ]
+)
+async def cmd_sleep(interaction: discord.Interaction, 操作: app_commands.Choice[str]) -> None:
+    if 操作.value == "on":
+        SCHEDULE_DATA["sleep_mode"] = True
+        ACTIVE_TALK_CHANNELS.clear()
+        save_schedule_data()
+        await interaction.response.send_message(
+            "スリープ**オン**にしたで。`/スリープ 操作:オフ` にするまで静かにしとくわ（スケジュール通知とコマンドは使える）。",
+            ephemeral=True,
+        )
+    else:
+        SCHEDULE_DATA["sleep_mode"] = False
+        save_schedule_data()
+        await interaction.response.send_message(
+            "スリープ**オフ**にしたで。また喋り出すぞ。",
+            ephemeral=True,
+        )
+
+
 @tree.command(name="トーク", description="なんJ民の連続トークを開始・終了する")
 @app_commands.describe(操作="開始 または 終了 を選ぶ")
 @app_commands.choices(
@@ -767,6 +816,18 @@ async def cmd_talk(interaction: discord.Interaction, 操作: app_commands.Choice
         return
 
     if 操作.value == "start":
+        if is_schedule_channel(ch.id):
+            await interaction.response.send_message(
+                "ここはスケジュール専用チャンネルやからトークはできへんで。",
+                ephemeral=True,
+            )
+            return
+        if is_sleeping():
+            await interaction.response.send_message(
+                "今スリープ中やから、先に `/スリープ 操作:オフ` にしてくれ。",
+                ephemeral=True,
+            )
+            return
         if ch.id in ACTIVE_TALK_CHANNELS:
             await interaction.response.send_message(
                 "もうこのチャンネルで連続トーク中やで（`/トーク 操作:終了` で止められる）。",
@@ -848,12 +909,22 @@ async def cmd_record(interaction: discord.Interaction) -> None:
 
 @tree.command(name="息抜き", description="息抜き・雑談ネタを1つ投下する")
 async def cmd_break_talk(interaction: discord.Interaction) -> None:
+    ch = interaction.channel
+    if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+        await interaction.response.send_message("テキストチャンネルで使ってくれ。", ephemeral=True)
+        return
+    if is_schedule_channel(ch.id):
+        await interaction.response.send_message("スケジュール専用チャンネルでは投げへんで。", ephemeral=True)
+        return
+    if is_sleeping():
+        await interaction.response.send_message("スリープ中やで（`/スリープ 操作:オフ` で解除）。", ephemeral=True)
+        return
+
     await interaction.response.defer(ephemeral=True)
-    if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
-        await run_channel_turn(
-            interaction.channel,
-            extra_instruction="息抜き雑談かくだらない煽りネタを1つ投下しろ。",
-        )
+    await run_channel_turn(
+        ch,
+        extra_instruction="息抜き雑談かくだらない煽りネタを1つ投下しろ。",
+    )
     await interaction.followup.send("息抜き投下したで", ephemeral=True)
 
 
@@ -865,9 +936,10 @@ async def cmd_schedule_set(interaction: discord.Interaction) -> None:
         return
 
     SCHEDULE_DATA["channel_id"] = ch.id
+    ACTIVE_TALK_CHANNELS.discard(ch.id)
     save_schedule_data()
     await interaction.response.send_message(
-        f"通知チャンネルを <#{ch.id}> に設定したで。",
+        f"通知チャンネルを <#{ch.id}> に設定したで（このチャンネルでは通常の雑談コメントはせえへんようになる）。",
         ephemeral=True,
     )
 
