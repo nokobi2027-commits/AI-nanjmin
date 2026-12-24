@@ -416,4 +416,4 @@ async def generate_with_retry(prompt: str, system_instruction: str = SYSTEM_INST
                 last_err = e
                 code = getattr(e, "code", None)
                 msg = str(e)
-                is_transient = code in (429, 500, 5
+                is_transient = code in (429, 500, 5）
